@@ -4,7 +4,9 @@ guard_bash runs it before every `git push` and blocks the push if it prints find
     py -3 .claude/scripts/push_audit.py        (exit 1 and the findings, or exit 0)
 
 1. The full check passed on exactly what is pushed: check.py records the tree it checked
-   (.claude/last-check.json) and HEAD's tree must be that one.
+   (.claude/last-check.json) and HEAD's tree must be that one - or differ from it only in changed end-to-end
+   case files (cpp/tools/<name>.txt: the check reads none of them, e2e_all.ps1 types them all before a
+   release; the user 2026-11-27).
 2. The commits being pushed (upstream..HEAD) add nothing to the shipped code (engine/, the
    C++ engine and IME, installer/, settings/ui/) that logs for debugging, records keys or
    what is typed, goes on the network, or writes a new kind of file; nor turns the IME's
@@ -149,6 +151,26 @@ def scan(diff: str, exceptions=()) -> list[str]:
     return findings
 
 
+def is_case_file(tree: str, path: str) -> bool:
+    """A file tools\\e2e_all.ps1 runs: it holds a case line (keys => text) - mixed_cases.txt and compare_probe.txt,
+    which the evaluations read, hold none (findings #238)."""
+    text = git("show", f"{tree}:{path}", check=False)
+    return any(" => " in line and not line.lstrip().startswith("#") for line in text.splitlines())
+
+
+def e2e_cases_only(old_tree: str, new_tree: str) -> bool:
+    """True when the two trees differ only in changed end-to-end case files, cpp/tools/<name>.txt holding case lines
+    in both (modified; one added, removed or renamed is not: what tools\\e2e_all.ps1 runs would change). The full
+    check reads none of the case files;
+    e2e_all.ps1 types every one before a release and release.ps1 publish refuses without its record of HEAD (the
+    user 2026-11-27: an expectation fixed after the release's e2e run is not worth a five-hour check again)."""
+    out = git("diff-tree", "-r", "--no-renames", "--name-status", old_tree, new_tree, check=False).splitlines()
+    rows = [line.split("\t", 1) for line in out if line.strip()]
+    return bool(rows) and all(len(r) == 2 and r[0] == "M" and re.fullmatch(r"cpp/tools/[^/]+\.txt", r[1])
+                              and is_case_file(old_tree, r[1]) and is_case_file(new_tree, r[1])
+                              for r in rows)
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     findings = []
@@ -158,6 +180,8 @@ def main() -> int:
     except (OSError, ValueError):
         recorded = None
     head_tree = git("rev-parse", "HEAD^{tree}").strip()
+    if recorded and recorded != head_tree and e2e_cases_only(recorded, head_tree):
+        recorded = head_tree  # (only end-to-end case files changed since the check: e2e_cases_only)
     if recorded != head_tree:
         findings.append("the full check has not passed on what is pushed: run `tools\\release.ps1 -Channel develop "
                         "-Phase prepare` (it runs the full check and records the tree it checked), then push")

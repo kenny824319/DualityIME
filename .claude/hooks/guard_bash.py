@@ -894,6 +894,30 @@ def guarded_write(command: str) -> bool:
     return False
 
 
+def option_value(args: list[str], names: tuple[str, ...]) -> str | None:
+    """The value the last of names gets in args (--x v, --x=v, -Rv), or None when none is given."""
+    value = None
+    for i, a in enumerate(args):
+        for n in names:
+            if a == n:
+                value = args[i + 1] if i + 1 < len(args) else ""
+            elif a.startswith(n + "="):
+                value = a.split("=", 1)[1]
+            elif len(n) == 2 and not a.startswith("--") and a.startswith(n) and len(a) > 2:
+                value = a[2:]
+    return value
+
+
+def notes_clean(path: str) -> bool:
+    """Release notes pass privacy_audit.py msg, the check the commit messages pass (findings #240); a file it cannot
+    read, or an audit that cannot run, is not clean."""
+    audit = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy_audit.py")
+    try:
+        return subprocess.run([sys.executable, audit, "msg", path], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def gh_writes(command: str) -> bool:
     """A gh command that is not a plain read: what it posts or changes isn't checked for personal data."""
     for words, wrapped, _clean in segments(command):
@@ -926,6 +950,15 @@ def gh_writes(command: str) -> bool:
                 if not method and any(re.match(r"-i*[fF]|--(raw-)?field|--input", a) for a in args):
                     return True
                 continue
+            # (the user 2026-11-27: Claude puts the release notes the user said yes to on a published Release -
+            # only the notes, from a file, nothing else of the Release; #93)
+            if top == "release" and len(positional) >= 2 and positional[1].lower() == "edit" and \
+                    all(a.split("=", 1)[0] in ("--notes-file", "--repo", "-R") for a in args if a.startswith("-")):
+                # (findings #240: this repository only, and notes that pass the privacy audit)
+                repo, notes = option_value(args, ("--repo", "-R")), option_value(args, ("--notes-file",))
+                if repo in (None, "kenny824319/DualityIME") and notes and notes_clean(notes):
+                    continue
+                return True
             if len(positional) < 2 or positional[1].lower() not in GH_READ.get(top, ()):
                 return True
     return False
