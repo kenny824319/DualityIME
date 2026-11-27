@@ -3312,8 +3312,10 @@ bool Composer::toggle_simplified() {
     if (!config.flag("simplified")) drop_mainland_picks();
     bool listed = !candidates.empty();
     int index = cand_index;
+    // (the same list again: a mark's row only if that was open - undo_commit's last word stays, findings #235)
+    bool end_mark = !cand_actions_.empty() && cand_actions_[0].type == "punct";
     refresh();
-    if (listed && open_candidates()) cand_index = std::min(index, static_cast<int>(candidates.size()) - 1);
+    if (listed && open_candidates(end_mark)) cand_index = std::min(index, static_cast<int>(candidates.size()) - 1);
     return config.flag("simplified");
 }
 
@@ -3915,10 +3917,24 @@ const Token* Composer::bracket_partner(const Token& tok) const {
     return nullptr;
 }
 
+const Token* Composer::trailing_mark() const {
+    // the caret at the end (#96): the last token, spaces after it looked past (the user 2026-11-27 「跳過空白換標點」);
+    // null when there is none
+    for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
+        auto shown = shown_mark(&*it);
+        bool spaces = shown && !shown->empty();
+        if (spaces)
+            for (char32_t ch : *shown)
+                if (ch != U' ' && ch != FULL_SPACE[0]) spaces = false;
+        if (!spaces) return &*it;
+    }
+    return nullptr;
+}
+
 bool Composer::punct_list() {
-    // the caret before a mark that is in the table (#53): its row as the candidates
-    if (!caret_) return false;  // (at the end: the last character's, as before - the user's 移到想改的字前方再按下)
-    const Token* tok = caret_token();
+    // the caret before a mark that is in the table (#53), or at the end right after one, spaces looked past (#96, the
+    // user 2026-11-27 「A 照你建議」): its row as the candidates
+    const Token* tok = caret_ ? caret_token() : trailing_mark();
     auto shown = shown_mark(tok);
     std::vector<ustr> row = shown ? punct_choices(*shown) : std::vector<ustr>{};
     if (row.empty()) return false;
@@ -3948,6 +3964,7 @@ bool Composer::punct_list() {
 void Composer::swap_punct(const Action& a) {
     // a mark picked from its row (#53): shown so from now on (fixed, as the replacement bar keeps what it puts), the
     // bracket it pairs with too; the caret past it; nothing learned
+    bool at_end = !caret_;  // (#96: picked at the end, the caret stays there, after any spaces)
     std::vector<std::tuple<int, int, ustr>> swaps{{a.start, a.end, a.text}};
     if (a.pair_start >= 0) swaps.emplace_back(a.pair_start, a.pair_end, a.pair_text);
     for (size_t i = 0; i < swaps.size(); ++i)  // (標點記憶, #83: before the swap shows)
@@ -3962,7 +3979,12 @@ void Composer::swap_punct(const Action& a) {
     candidates.clear();
     cand_actions_.clear();
     refresh();
-    caret_past(a.end);
+    if (at_end) {
+        caret_.reset();
+        render();
+    } else {
+        caret_past(a.end);
+    }
 }
 
 const std::tuple<int, ustr, ustr, std::string>* Composer::mark_entry(const Token& tok) const {
@@ -5032,8 +5054,8 @@ void Composer::pin(int start, const std::vector<ustr>& rds, const std::vector<us
 
 // ---- candidates ------------------------------------------------------------------------
 
-bool Composer::open_candidates() {
-    if (!open_list()) return false;
+bool Composer::open_candidates(bool end_mark) {
+    if (!open_list(end_mark)) return false;
     if (user.simplified && !(!cand_actions_.empty() && cand_actions_[0].type == "ja"))
         simplified_list();  // (not a Japanese 文節's list: its words are Japanese - findings #166)
     return true;
@@ -5095,7 +5117,8 @@ void Composer::simplified_list() {
 
 static std::map<int, char32_t> chars_of(const std::vector<Segment>& segments);  // (below; open_list reads it, #51)
 
-bool Composer::open_list() {
+bool Composer::open_list(bool end_mark) {
+    // end_mark: at the end, a mark there lists its row (#96); undo_commit opens the last word's list instead
     cand_expanded = false;
     cand_first = 0;
     if (ja_token()) {  // 中日混打 (#36): a Japanese 文節's candidates
@@ -5108,10 +5131,12 @@ bool Composer::open_list() {
         cand_index = 0;
         return true;
     }
-    if (punct_list()) return true;
+    // (映射詞彙 first: only at the end, where a code ending in a mark - tw. - comes before the mark's row, findings
+    // #236; in the middle it offers nothing and the mark's row comes first as ever)
     std::vector<ustr> labels;
     std::vector<Action> actions;
     shortcut_candidates(labels, actions);
+    if (labels.empty() && (end_mark || caret_) && punct_list()) return true;
     if (labels.empty()) {  // (a code 代碼記憶 reads as English: back as before first, mp3 允)
         const Token* at = caret_ ? caret_token() : (tokens.empty() ? nullptr : &tokens.back());
         if (learned_code(at)) correction_choices(at, labels, actions);
@@ -7697,7 +7722,7 @@ ustr Composer::undo_commit() {
     caret_.reset();
     commit.clear();
     refresh(&undo.syllables);  // (the syllables the picks are numbered by)
-    open_candidates();
+    open_candidates(false);  // (the last word's list, a mark at the end or not: findings #234)
     return text;
 }
 

@@ -47,7 +47,7 @@ CASES = [
     # list does not open and Enter sends the text - its context must not reach the 接續前文選字 case next (#46)
     "up e9 vu;g4ru042l354h3h42k7ru,6eji3{HOME}{RIGHT}{RIGHT}" + "{DOWN}" * 10 + "{ENTER}{RESET}",
     # #53 (second to fifteenth: --cases 15 runs them): the caret before a mark, ↓ lists its row; a pick swaps it, a
-    # bracket's partner follows; at the end, as before; a mark in no row (<, the symbol keyboard's ●) nothing; the swap
+    # bracket's partner follows; at the end its row too (#96); a mark in no row (<, the symbol keyboard's ●) nothing; the swap
     # stays through typing and Backspace; a mark typed right before a swapped one stays a mark (findings #108, full
     # width), or before a pick from the replacement bar (#115); brackets pair by kind (#109); a mark with no row of its
     # own lists every row holding it (#110, #113: … back to ……); each width lists its own width (? its half-width row, ( none,
@@ -57,7 +57,15 @@ CASES = [
     "su3{^,}{LEFT}{DOWN}{DOWN}{ENTER}{ENTER}", "su3,cl3{LEFT}{LEFT}{DOWN}2{ENTER}", "su3{^.}{LEFT}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}",
     "ji3[su3cl3.]{HOME}{RIGHT}{DOWN}2{ENTER}", "su3{^[}cl3:){^]}{HOME}{RIGHT}{DOWN}2{ENTER}",
     "su3{^[}cl3{LEFT}{LEFT}{DOWN}4{LEFT}{DOWN}2{ENTER}",
-    "su3{^[}cl3{^[}ji3{^]}{^]}{HOME}{RIGHT}{DOWN}2{ENTER}", "su3{^[}cl3{LEFT}{LEFT}{DOWN}3{ENTER}", "su3{^,}{DOWN}{ESC}{ENTER}",
+    "su3{^[}cl3{^[}ji3{^]}{^]}{HOME}{RIGHT}{DOWN}2{ENTER}", "su3{^[}cl3{LEFT}{LEFT}{DOWN}3{ENTER}",
+    # (#96, the twelfth: at the end right after a mark, ↓ lists its row and the caret stays at the end - full and half
+    # width, after English, a bracket with its partner, the last of two marks, spaces after the mark looked past; a
+    # character or a space after one as before)
+    "su3{^,}{DOWN}{ESC}{ENTER}su3{^,}{DOWN}2cl3{ENTER}su3cl3?{DOWN}2{ENTER}ok?{DOWN}2{ENTER}"
+    "su3{^[}cl3{^?}{^]}{DOWN}2{ENTER}su3{^,}  {DOWN}2{BACK}{ENTER}su3cl3 {DOWN}2{ENTER}su3cl3{DOWN}{ESC}{ENTER}"
+    # (undo_commit: the last word's list, not the mark's, findings #234 - also after 簡體輸出 is toggled, #235 - and
+    # the mark's row stays through the toggle)
+    "su3cl3{^.}{ENTER}{UNDO}{SC}{SC}{ESC}su3cl3{^.}{DOWN}{SC}{SC}{ESC}tw.{DOWN}1{ENTER}{RESET}",
     "su3<{LEFT}{DOWN}{ENTER}", "su3`f{LEFT}{DOWN}{ENTER}?cl3{LEFT}{LEFT}{DOWN}2{ENTER}(\\{LEFT}{DOWN}2{ENTER}{ENTER}",
     # (the fifteenth goes on after its {RESET} with 中日混打's keys, #36 - so --cases 15 types them; English in the other
     # settings): a Japanese sentence, Chinese then Japanese, a mark after Japanese, a Japanese 文節 picked from ↓ then
@@ -65,7 +73,8 @@ CASES = [
     # Japanese (#172), the caret inside a Japanese piece and mid-syllable (#164, #173), a pick kept when a long sentence
     # sends its start (#165)
     "su3{^,}{LEFT}{DOWN}2{END}cl3{BACK}{ENTER}{RESET}"
-    "kyouhaiitenki{ENTER}ji3rup wu0 fm4konbini{ENTER}kyou,{ENTER}hasi{DOWN}{DOWN}{ENTER}wo{ENTER}"
+    "kyouhaiitenki{ENTER}ji3rup wu0 fm4konbini{ENTER}kyou,{ENTER}kyou{^.}{DOWN}2{ENTER}{ENTER}"  # (#96 after Japanese)
+    "hasi{DOWN}{DOWN}{ENTER}wo{ENTER}"
     "kyouk{BACK}{ENTER}kon{ENTER}ji33.5{ENTER}su32026-11-26{ENTER}Tokyo{ENTER}watasiha20sai{ENTER}3jini{ENTER}"
     "a1,000{ENTER}kyouTokyo{ENTER}kyouhaiitenki{LEFT}x{ENTER}kyoukonn{LEFT}{LEFT}{DOWN}{ENTER}{ENTER}"
     "kyouhaiitenki{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}x{ENTER}kyouhaiitenkin{LEFT}{LEFT}{ENTER}"
@@ -591,7 +600,8 @@ DICTIONARY = {
               ["New York披薩", "ㄆㄧ ㄙㄚˋ"], ["iPhone15", ""], ["拍胸脯保證", "ㄆㄞ ㄒㄩㄥ ㄆㄨˇ ㄅㄠˇ ㄓㄥˋ"],
               ["陳㐀", "ㄔㄣˊ ？"], ["我們㐀", "ㄨㄛˇ ㄇㄣ˙ ？"]],  # (框選查詢 writes ？ for a character it has no reading of)
     "shortcuts": [["addr", "台北市信義區"], ["sig", "祝 順心"], ["cl3", "你好嗎"], ["台灣", "Taiwan"], ["KFC", "肯德基"],
-                  ["zqx", "先回家洗澡"]],  # (zqx: 接續前文選字 reads a 映射詞彙 sent, #37)
+                  ["zqx", "先回家洗澡"], ["tw.", "台灣"]],  # (zqx: 接續前文選字 reads a 映射詞彙 sent, #37; tw.: a
+    # code ending in a mark comes before the mark's row at the end, findings #236)
 }
 
 # 快速填入 (quick_fill.json, #21): ` then Space lists them

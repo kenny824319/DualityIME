@@ -5722,10 +5722,97 @@ class PunctuationSwapTest(Base):
         self.press("s", "u", "3"); c.type_full_punct("["); self.press("c", "l", "3", "LEFT", "LEFT", "DOWN", "3")
         self.assertEqual(c.composition, "你（好")
 
-    def test_at_the_end_down_is_as_before(self):
+    def test_at_the_end_the_mark_last_typed(self):
+        # (#96, the user 2026-11-27 「A 照你建議」: the caret at the end, right after a mark in the table, ↓ lists that
+        # mark's row; the caret stays at the end)
         c = self.c
         self.press("s", "u", "3"); c.type_full_punct(","); self.press("DOWN")
-        self.assertEqual(c.candidates[0], "你")
+        self.assertEqual(c.candidates, ["，", "、", "；", "："])
+        self.press("2")
+        self.assertEqual((c.composition, c.candidates, c.cursor), ("你、", [], 2))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "你、")
+
+    def test_at_the_end_a_bracket_changes_with_its_partner(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("]")
+        self.press("DOWN")
+        self.assertEqual(c.candidates[:2], ["」", "』"])
+        self.press("2")
+        self.assertEqual((c.composition, c.cursor), ("你『好』", 4))
+
+    def test_at_the_end_a_half_width_mark_too(self):
+        # (#96: half-width as well, after English too - its half-width row, as in the middle)
+        c = self.c
+        self.press(*"su3cl3?", "DOWN")
+        self.assertEqual(c.candidates, ["?", "!", "."])
+        self.press("2")
+        self.assertEqual(c.composition, "你好!")
+        c.reset()
+        self.press(*"ok?", "DOWN")
+        self.assertEqual(c.candidates, ["?", "!", "."])
+
+    def test_at_the_end_two_marks_the_last_one(self):
+        # (#96: the mark right before the caret; ← first for the one before it)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("?"); c.type_full_punct("]")
+        self.press("DOWN")
+        self.assertEqual(c.candidates[:2], ["」", "』"])
+        self.press("ESC", "LEFT", "LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["？", "！", "。", "⁇"])
+
+    def test_at_the_end_spaces_after_the_mark_are_looked_past(self):
+        # (#96, the user 2026-11-27 「跳過空白換標點」: the caret stays at the end, after the spaces)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct(","); self.press(" ", " ", "DOWN")
+        self.assertEqual(c.candidates, ["，", "、", "；", "："])
+        self.press("2")
+        self.assertEqual((c.composition, c.cursor), ("你、  ", 4))
+
+    def test_at_the_end_a_character_or_a_mark_in_no_row_as_before(self):
+        c = self.c
+        self.press(*"su3cl3", "DOWN")
+        self.assertEqual(c.candidates[0], "好")
+        c.reset()
+        self.press(*"su3cl3 ", "DOWN")  # (a space after a character: the character's, as before)
+        self.assertEqual(c.candidates[0], "好")
+        c.reset()
+        self.press(*"su3<", "DOWN")
+        self.assertNotIn("<", c.candidates)
+
+    def test_undo_commit_opens_the_last_word_not_the_mark(self):
+        # (findings #234: undo_commit opens the last word's list, as its docstring says, a mark at the end or not)
+        c = self.c
+        self.press(*"su3cl3"); c.type_full_punct("."); self.press("ENTER")
+        self.assertEqual(c.undo_commit(), "你好。")
+        self.assertEqual(c.candidates[0], "好")
+        # (findings #235: 簡體輸出 toggled with that list open keeps it; with the mark's row open, the row)
+        try:
+            c.toggle_simplified()
+            self.assertEqual(c.candidates[0], "好")
+            c.toggle_simplified()
+            c.reset()
+            self.press(*"su3cl3"); c.type_full_punct("."); self.press("DOWN")
+            c.toggle_simplified()
+            self.assertEqual(c.candidates[0], "。")
+        finally:
+            if c.config.simplified:
+                c.toggle_simplified()
+
+    def test_at_the_end_after_japanese_too(self):
+        # (#96, the user 2026-11-27: the Japanese side as well, still learning nothing there, findings #186)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:  # (the composer is the class's: 中日混打 off again for the tests after this one, findings #241)
+            self.press(*"watashi"); c.type_full_punct("."); self.press("DOWN")
+            self.assertEqual(c.candidates[0], "。")
+            self.press("2")
+            self.assertEqual(c.composition[-1], "！")
+            self.press("ENTER")
+            self.assertEqual(c.user.punct.picks, {})
+        finally:
+            c.set_japanese(None)
 
     def test_not_in_the_table_nothing_happens(self):
         c = self.c
@@ -8214,6 +8301,18 @@ class PersonalDictionaryTest(unittest.TestCase):
         self.c.key(ch="1")
         self.assertEqual(self.c.commit, "我台北市信義區")
         self.assertEqual(self.c.lm_context, "我台北市信義區")  # (接續前文選字 reads what it sent too, #37)
+
+    def test_a_shortcut_ending_in_a_mark_comes_before_the_marks_row(self):
+        # (findings #236: at the end ↓ lists the mark's row (#96) - but a code ending in it, tw., is the shortcut first)
+        self.write(shortcuts=[["tw.", "台灣"]])
+        self.type("tw.")
+        self.c.key(special="DOWN")
+        self.assertEqual(self.c.candidates, ["台灣"])
+        self.c.key(special="ESC")
+        self.c.key(special="ESC")
+        self.type("ok.")
+        self.c.key(special="DOWN")
+        self.assertEqual(self.c.candidates[0], ".")
 
     def test_part_of_a_shortcut_lists_the_matches(self):
         self.write(shortcuts=[["addr", "台北市信義區"], ["adm", "管理員"]])

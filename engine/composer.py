@@ -2602,8 +2602,10 @@ class Composer:
         if not self.config.simplified:
             self._drop_mainland_picks()
         listed, index = bool(self.candidates), self.cand_index
+        # (the same list again: a mark's row only if that was open - undo_commit's last word stays, findings #235)
+        end_mark = bool(self._cand_actions) and self._cand_actions[0][0] == "punct"
         self._refresh()
-        if listed and self._open_candidates():
+        if listed and self._open_candidates(end_mark):
             self.cand_index = min(index, len(self.candidates) - 1)
         return self.config.simplified
 
@@ -3641,8 +3643,8 @@ class Composer:
                         self.overrides[(k, 1)] = ((rds[k - a],), p[k - a], KEPT, (start, len(readings)))
 
     # ---- candidates --------------------------------------------------------
-    def _open_candidates(self):
-        if not self._open_list():
+    def _open_candidates(self, end_mark=True):
+        if not self._open_list(end_mark):
             return False
         if self.user.simplified and not (self._cand_actions and self._cand_actions[0][0] == "ja"):
             self._simplified_list()  # (not a Japanese 文節's list: its words are Japanese - findings #166)
@@ -3698,11 +3700,19 @@ class Composer:
                 depth -= 1
         return None
 
+    def _trailing_mark(self):
+        """The caret at the end (#96): the last token, spaces after it looked past (the user 2026-11-27 「跳過空白換標點」);
+        None when there is none."""
+        for t in reversed(self.tokens):
+            shown = self._shown_mark(t)
+            if not (shown and not shown.strip(" " + FULL_SPACE)):
+                return t
+        return None
+
     def _punct_list(self):
-        """The caret before a mark that is in the table (#53): its row as the candidates."""
-        if self.caret is None:
-            return False  # (at the end: the last character's, as before - the user's 移到想改的字前方再按下)
-        tok = self._caret_token()
+        """The caret before a mark that is in the table (#53), or at the end right after one, spaces looked past (#96,
+        the user 2026-11-27 「A 照你建議」): its row as the candidates."""
+        tok = self._caret_token() if self.caret is not None else self._trailing_mark()
         shown = self._shown_mark(tok)
         row = punct_choices(shown) if shown else []
         if not row:
@@ -3720,6 +3730,7 @@ class Composer:
         """A mark picked from its row (#53): shown so from now on (fixed, as the replacement bar keeps what it puts),
         the bracket it pairs with too; the caret past it; nothing learned."""
         _, start, end, text, partner = action
+        at_end = self.caret is None  # (#96: picked at the end, the caret stays there, after any spaces)
         for (a, b, _), how in zip([(start, end, text)] + ([partner] if partner else []), ("swap", "partner")):
             self._note_swap(a, b, how)  # (標點記憶, #83: before the swap shows)
         for a, b, t in [(start, end, text)] + ([partner] if partner else []):
@@ -3727,7 +3738,11 @@ class Composer:
             self.fixed[a] = (b, t)
         self.candidates, self._cand_actions = [], []
         self._refresh()
-        self._caret_past(end)
+        if at_end:
+            self.caret = None
+            self._render()
+        else:
+            self._caret_past(end)
 
     def _mark_entry(self, tok):
         """標點記憶 (#83): mark_from's entry for the mark token tok, while it still holds its keys; else None."""
@@ -3892,7 +3907,8 @@ class Composer:
             memory.save()
         return changes
 
-    def _open_list(self):
+    def _open_list(self, end_mark=True):
+        """end_mark: at the end, a mark there lists its row (#96); undo_commit opens the last word's list instead."""
         self.cand_expanded, self.cand_first = False, 0
         if self._ja_token() is not None:  # 中日混打 (#36): a Japanese 文節's candidates
             labels, actions = self._ja_candidates()
@@ -3900,9 +3916,11 @@ class Composer:
                 self.candidates, self._cand_actions, self.cand_index = labels, actions, 0
                 return True
             return False
-        if self._punct_list():
-            return True
+        # (映射詞彙 first: only at the end, where a code ending in a mark - tw. - comes before the mark's row, findings
+        # #236; in the middle it offers nothing and the mark's row comes first as ever)
         labels, actions = self._shortcut_candidates()
+        if not labels and (end_mark or self.caret is not None) and self._punct_list():
+            return True
         if not labels:  # (a code 代碼記憶 reads as English: back as before first, mp3 允)
             at = self._caret_token() if self.caret is not None else (self.tokens[-1] if self.tokens else None)
             if self._learned_code(at):
@@ -5696,7 +5714,7 @@ class Composer:
         self.caret = None
         self.commit = ""
         self._refresh(syllables)
-        self._open_candidates()
+        self._open_candidates(end_mark=False)  # (the last word's list, a mark at the end or not: findings #234)
         return text
 
     def _remember(self, text):

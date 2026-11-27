@@ -357,6 +357,7 @@ private:
     const Token* caret_token() const;
     std::optional<ustr> shown_mark(const Token* tok) const;  // #53
     const Token* bracket_partner(const Token& tok) const;
+    const Token* trailing_mark() const;  // #96
     bool punct_list();
     void swap_punct(const Action& a);
     int width(const Token& t) const;
@@ -379,8 +380,8 @@ private:
     enum class PinWay { None, Chars, Phrase };
     PinWay pin_way(const std::vector<ustr>& rds, const std::vector<ustr>& chars) const;
     void pin(int start, const std::vector<ustr>& rds, const std::vector<ustr>& chars);
-    bool open_candidates();
-    bool open_list();
+    bool open_candidates(bool end_mark = true);
+    bool open_list(bool end_mark = true);
     void simplified_list();  // 簡體輸出 (#32): Mainland words first, labels in Simplified characters
     ustr shown_phrase(int s, int l, const ustr& p) const;  // a phrase as shown and sent (#32)
     std::vector<TermChange> learn_terms(bool save = true, std::optional<int> end = std::nullopt);
