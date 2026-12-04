@@ -139,7 +139,9 @@ private:
     bool no_text_field(ITfContext* ctx);
     bool password_field(ITfContext* ctx);
     bool ctrl_punct_key(ITfContext* ctx, WPARAM vk, LPARAM lp);  // Ctrl + a key the setting ctrl_full_punct makes full width
+    wchar_t ctrl_mark_char(WPARAM vk, LPARAM lp);  // ...the mark it types: the key's, 1 6 9 0 shifted (! ^ ( ), #112)
     bool lone_chord(WPARAM vk);  // Ctrl (and Shift) with this key only: no other key of a shortcut held (#46, #73)
+    bool paste_key(ITfContext* ctx, WPARAM vk);  // Ctrl+V while typing that the engine takes (#107): paste_text_ read
     void stuck_key_hint(unsigned vk);  // "Insert 沒有放開" at the caret (#73), once a minute a key
     bool key_down(ITfContext* ctx, WPARAM vk, LPARAM lp);
     void key_up(WPARAM vk);
@@ -203,6 +205,8 @@ private:
     DWORD layout_cookie_ = TF_INVALID_COOKIE;
     RECT last_end_rc_{}, last_tip_rc_{};  // the boxes' last right places, while the text is being typed
     bool last_end_ok_ = false, last_tip_ok_ = false;
+    RECT last_comp_rc_{};                 // ...the text's own, for the candidate box (#102)
+    bool last_comp_ok_ = false;
     TfGuidAtom attr_atom_ = TF_INVALID_GUIDATOM;
     ComPtr<ITfComposition> composition_;
     ComPtr<ITfContext> comp_context_;
@@ -232,6 +236,12 @@ private:
     ULONGLONG shift_down_at_ = 0, ctrl_down_at_ = 0, ctrl_tapped_at_ = 0;
     // a key held that no input method saw go down kept Ctrl + a punctuation key the program's (#73)
     unsigned held_unseen_ = 0;        // that key (ctrl_punct_key), 0 none
+    std::wstring paste_text_;         // the clipboard's text paste_key read (#107)
+    // test_key_down's paste_key took this Ctrl+V (its lParam): key_down sends paste_text_ as read, and test_key_down
+    // seeing the same key again (OnTestKeyDown, then key_down's own call) does not read the clipboard again - a second
+    // read another program held made the V a ㄒ (findings #432), then left the key eaten with nothing sent (#442)
+    bool paste_ready_ = false;
+    LPARAM paste_lp_ = 0;
     ULONGLONG hinted_at_[256] = {};   // when each key was last named at the caret
 
     // 拿回重選: what was sent last, where

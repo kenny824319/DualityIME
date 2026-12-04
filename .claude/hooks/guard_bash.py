@@ -50,6 +50,11 @@ INSTALL_REASON = "This installs software; the user confirms installs."
 # (the same files guard_paths protects from the editing tools)
 GUARDED = (r"(?<![\w.-])(\.git(?![\w.-])|\.claude/(hooks|scripts)(?![\w.-])|\.claude/settings"
            r"|\.claude/(push-audit-allow\.txt|last-check\.json)(?![\w.-])|\.claude(?!/?[\w.-]))")
+# (project) ...of them, git's own files and the full check's record are never written from the shell, even with the
+# user's yes; a write to the rest (the hooks, scripts, settings, the push audit's exceptions) asks - the user 2026-11-29
+# 「碰到 guard 的也跳確認」: they answer the prompt, from the phone too
+GIT_INTERNAL = r"(?<![\w.-])(\.git(?![\w.-])|\.claude/last-check\.json(?![\w.-])|\.claude(?!/?[\w.-]))"
+# (...and the .claude folder itself: a write to it could put the record there - mv x/last-check.json .claude, findings #364)
 # (regex, reason). Commands that must never run in this repo; the reason should
 # say what to do instead.
 BLOCK: list[tuple[str, str]] = [
@@ -143,11 +148,14 @@ ASK: list[tuple[str, ...]] = [
         r"|\bshutil\.rmtree\b|\bos\.(remove|unlink|rmdir)\b|\.unlink\("
         r"|\[(System\.)?IO\.(File|Directory)\]::Delete",
         "This deletes files; the user confirms every deletion.",
+        "auto-ask",  # (the user 2026-11-29: asked in auto mode too, answered from the phone; Claude names the files and
+                     # why before running it)
     ),
     (
         r"\b(taskkill|Stop-Process|pkill|killall)\b|\.Kill\("
         r"|(^|[\s;&|(`/\\\"'{])(kill|spps)(\.exe)?\s",
         "This stops a running program (the input method engine the user is typing with, maybe).",
+        "auto-ask",  # (the user 2026-11-29: asked in auto mode too, answered from the phone ("部屬之類的也是要我下指令", "taskkill ... 我也需要遠端你問我"))
     ),
     (
         r"\bpip[\w.]*\s+(-\S+\s+)*install\b"
@@ -167,6 +175,7 @@ ASK: list[tuple[str, ...]] = [
         r"\b(register|deploy)\.cmd\b",
         "This registers the input method with Windows or swaps its files and stops the running engine; "
         "the user confirms.",
+        "auto-ask",  # (the user 2026-11-29: asked in auto mode too, answered from the phone ("部屬之類的也是要我下指令", "taskkill ... 我也需要遠端你問我"))
     ),
     # (e2e.ps1 / wt_test.ps1, the end-to-end tests, run without asking: the user's call, 2026-10-27)
 ]
@@ -262,6 +271,32 @@ BRANCH_WRITE = {
 }  # fmt: skip
 LISTING = {"--list", "-l", "--contains", "--no-contains", "--merged",
            "--no-merged", "--points-at", "--show-current"}  # fmt: skip
+# git branch's long options, to read an abbreviation as git does (--del is --delete: findings #351).
+BRANCH_LONG = (
+    "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream",
+    "--edit-description", "--track", "--no-track", "--list", "--contains", "--no-contains",
+    "--merged", "--no-merged", "--points-at", "--show-current", "--all", "--remotes",
+    "--verbose", "--quiet", "--column", "--no-column", "--sort", "--format", "--color",
+    "--no-color", "--abbrev", "--no-abbrev", "--create-reflog", "--recurse-submodules",
+    "--omit-empty", "--ignore-case",
+)  # fmt: skip
+
+
+def branch_flags(args: list[str]) -> set[str]:
+    """git branch's options as git reads them (findings #351): -df is -d -f, --del --forc is --delete --force; an
+    abbreviation of no single long option stays as typed."""
+    out: set[str] = set()
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            full = [o for o in BRANCH_LONG if o.startswith(name)]
+            out.add(name if name in BRANCH_LONG or len(full) != 1 else full[0])
+        elif a.startswith("-") and len(a) > 1:
+            out.update("-" + ch for ch in a[1:])
+    return out
+
 CONFIG_WRITE = {"--unset", "--unset-all", "--add", "--replace-all", "--edit", "-e",
                 "--rename-section", "--remove-section"}  # fmt: skip
 TAG_WRITE = {"-d", "--delete", "-a", "--annotate", "-s", "--sign", "-f", "--force",
@@ -285,8 +320,9 @@ def read_only(sub: str, args: list[str]) -> bool:
     first = args[0] if args else ""
     if sub in READ_ONLY:
         return True
-    if sub == "branch":
-        return not flags & BRANCH_WRITE and (not positional or bool(flags & LISTING))
+    if sub == "branch":  # (bundled -df and abbreviated --del --forc read as git does: findings #351)
+        found = branch_flags(args)
+        return not found & BRANCH_WRITE and (not positional or bool(found & LISTING))
     if sub == "tag":
         return not flags & TAG_WRITE and (not positional or bool(flags & LISTING))
     if sub == "config":
@@ -334,8 +370,8 @@ def allowed_by_commit_policy(sub: str, args: list[str]) -> bool:
         # `checkout <file>` throws away changes and looks like `checkout <branch>`:
         # only creating a branch is safe to tell apart.
         return flags in ({"-b"},) and len(args) == 2
-    if sub == "branch":
-        return not flags & BRANCH_WRITE  # Creating a branch.
+    if sub == "branch":  # Creating a branch: no option at all (findings #351: -df, --del --forc deleted unasked).
+        return not any(a.startswith("-") for a in args)
     if sub == "priv":  # (project) the alias for the private repo of internal files: it talks only to that repo
         if first == "push":
             return args[1:] in ([], ["-q"], ["origin", "main"])
@@ -738,6 +774,50 @@ def git_writes(command: str, policy: str) -> list[str]:
     return found
 
 
+# (project, the user 2026-11-29: "git branch -d 與 git apply 改成能用詢問的，讓我遠端可以按", and later "git archive 與 mkdir
+# 的指令也讓我能遠端按", git merge chosen with deploy.cmd and stopping a program) these git writes ask even in a mode
+# without prompts of its own (auto): the prompt reaches the user, who answers it from the phone too. (mkdir was never
+# stopped: it runs as before.) reset, checkout --, rebase, tag, stash and the rest stay blocked there.
+REF_NAME = re.compile(r"[\w./-]+")
+
+
+def auto_ask_git(sub: str, args: list[str]) -> bool:
+    if any(ch in a for a in args for ch in "$`\\"):  # (a word the shell turns into more than the prompt shows: #353)
+        return False
+    if sub in ("apply", "archive", "merge"):  # (archive writes no ref: a tree out, an old version to compare with; merge:
+        return True                            # a feature branch into develop - into main stays the user's own call)
+    if sub == "priv":  # (the user 2026-11-29 「改成跳確認」: the status hooks' settings into the private repo, which git
+        # ignores - its first add needs -f; the internal files themselves run unasked: allowed_by_commit_policy)
+        paths = [a.replace("\\", "/") for a in args[1:] if a not in ("-A", "--all", "--", "-f", "--force")]
+        return args[:1] == ["add"] and paths == [".claude/settings.local.json"]
+    if sub == "branch":  # (-d / --delete only, plain branch names: -D deletes a branch not merged)
+        positional = [a for a in args if not a.startswith("-")]
+        flags = branch_flags(args)
+        return bool(positional) and bool(flags) and flags <= {"-d", "--delete"} and \
+            all(REF_NAME.fullmatch(p) for p in positional)
+    return False
+
+
+def git_writes_auto_ask(command: str, policy: str) -> bool:
+    """Every git write in `command` (those git_writes finds) is one auto_ask_git asks for, git run itself - not through
+    xargs or an encoded script (findings #353) - and cleanly quoted."""
+    if decoded(command):
+        return False
+    some = False
+    for sub, args, clean, words in git_calls(command):
+        if sub is None:
+            if program(words[0]) == "xargs":  # (`... | xargs git`: from stdin)
+                return False
+            continue
+        if read_only(sub, args) or (clean and policy in ("commit", "push") and allowed_by_commit_policy(sub, args)) \
+                or (clean and policy == "push" and sub == "push"):
+            continue
+        if not clean or program(words[0]) != "git" or not auto_ask_git(sub, args):
+            return False
+        some = True
+    return some
+
+
 def downloads(args: list[str]) -> bool:
     """npx / npm exec: whether a missing package is downloaded. It is unless
     the last of --yes / --no before the package name is --no."""
@@ -828,6 +908,25 @@ def guarded(word: str) -> bool:
     return bool(re.search(GUARDED, path, re.IGNORECASE))
 
 
+def normal_path(word: str) -> str:
+    """word as a path with ./, // and x/.. taken out, a "/" after it (.git/. and a/.. end like folders): as guarded() and
+    names_git_internal() read it."""
+    path = re.sub(r"/+(\./+)*", "/", word.replace("\\", "/") + "/")
+    while (shorter := re.sub(r"""(?<![^/\s'"=:(,])(?!\.\./)[^/\s'"=:(,]+/\.\./""", "", path, count=1)) != path:
+        path = shorter
+    return path
+
+
+def names_git_internal(command: str) -> bool:
+    """`command` names git's own files, the full check's record or the .claude folder itself anywhere in its text,
+    however the path is spelled (GIT_INTERNAL on each word as guarded() reads it - findings #364: .claude/./last-check.json
+    and mv x .claude asked where they had been blocked): a guarded write that does is blocked, whoever would answer a
+    prompt."""
+    text = command.replace("\\", "/")
+    return any(re.search(GIT_INTERNAL, normal_path(word), re.IGNORECASE)
+               for word in [text, *re.findall(r"""[^\s'"=;&|()<>`]+""", text)])
+
+
 def redirect_targets(text: str) -> list[str]:
     """Where the redirects of a command line write. Read from the text, not from words: `x>file` is one word, and
     a quoted `"> file"` writes nowhere. A backslash before a quote, outside quotes, doesn't open one."""
@@ -909,11 +1008,12 @@ def option_value(args: list[str], names: tuple[str, ...]) -> str | None:
 
 
 def notes_clean(path: str) -> bool:
-    """Release notes pass privacy_audit.py msg, the check the commit messages pass (findings #240); a file it cannot
-    read, or an audit that cannot run, is not clean."""
-    audit = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy_audit.py")
+    """Release notes pass tools/notes_audit.py, the privacy audit's rules for what goes public (findings #240) - not
+    privacy_audit.py msg, whose one short line an item refused the notes the user said yes to (findings #431, #305); a
+    file it cannot read (UTF-16 too, findings #314), or an audit that cannot run, is not clean."""
+    audit = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "notes_audit.py")
     try:
-        return subprocess.run([sys.executable, audit, "msg", path], capture_output=True, timeout=60).returncode == 0
+        return subprocess.run([sys.executable, audit, path], capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1006,29 +1106,89 @@ def skips_hooks(command: str) -> bool:
     return False
 
 
+PYTHON = re.compile(r"^(pyw?|pythonw?[\d.]*)$")
+PYTHON_VALUE_OPTIONS = ("-X", "-W", "-Q")  # (options that take the next word: `py -3 -X utf8 x.py`)
+BACKGROUND_PYTHON_REASON = (
+    "a Python command in the background goes through `py -3 tools/longrun.py start --name <name> [--log <file>] -- "
+    "<command>`, then `py -3 tools/longrun.py wait <id>` in the background: longrun's run survives a Claude Code "
+    "restart and the Stop hook sees it (the user 2026-12-04, after runs ended unseen and a restart cut the waits). "
+    "Tests (`-m unittest`) and longrun.py itself may run in the background; anything else, in the foreground or "
+    "through longrun.")
+
+
+def background_python(command: str) -> bool:
+    """(project) Whether a command run in the background calls Python on anything but tools/longrun.py or unittest.
+    What follows a longrun.py call is longrun's to run (`start ... -- py -3 x.py`, a quoted `-- sh -c "..."` too)."""
+    # (the commands parsed out of a longrun call's quoted arguments, each to be met once as the nested segment
+    # segments() yields for it right after: longrun's; the same command elsewhere is this shell's - findings #495)
+    owned: list[tuple[str, ...]] = []
+    for words, wrapped, _clean in segments(command):
+        if tuple(words) in owned:
+            owned.remove(tuple(words))
+            continue
+        for k in starts(words, wrapped):
+            name = program(words[k])
+            args = words[k + 1:]
+            if name == "uv" and args[:1] == ["run"]:  # (`uv run x.py`: Python through uv)
+                args = args[1:]
+            elif not PYTHON.match(name):
+                continue
+            i = 0
+            while i < len(args) and args[i].startswith("-") and not args[i].startswith(("-m", "-c")):
+                i += 2 if args[i] in PYTHON_VALUE_OPTIONS else 1
+            if i < len(args) and args[i].startswith("-m"):
+                module = args[i][2:] or (args[i + 1] if i + 1 < len(args) else "")
+                if module == "unittest":
+                    break
+                return True
+            if i < len(args) and args[i].startswith("-c"):
+                return True
+            if i < len(args) and args[i].replace("\\", "/").lower().endswith("tools/longrun.py"):
+                for arg in args[i + 1:]:
+                    # (a quoted command: segments() parses it into segments of its own only for a wrapped caller -
+                    # findings #497: pyw, python3.11 are not, and their entries would be left for the same command
+                    # outside to use)
+                    if wrapped and re.search(r"\s", arg):
+                        # (from depth 1, as segments() parses a top-level call's arguments: no deeper entry the
+                        # generator never yields - findings #498, an EncodedCommand reopening quotes)
+                        owned.extend(tuple(w) for w, _wr, _cl in segments(arg, 1))
+                break
+            return True
+    return False
+
 def decide(
-    command: str, policy: str, unattended: bool = False
+    command: str, policy: str, unattended: bool = False, background: bool = False
 ) -> tuple[str, str] | None:
     """("block" | "ask", reason), or None to let the command run.
 
     `unattended`: the permission mode shows no prompts, so asks become blocks.
+    `background`: the tool runs it in the background (run_in_background).
     """
     # Heredoc bodies that are data are not commands (see heredocs()); the
     # patterns and the git check also see what encoded scripts would run.
     command = heredocs(command)
     text = "\n".join([command, *decoded(command)])
+    if background and background_python(command):
+        return "block", f"Blocked: {BACKGROUND_PYTHON_REASON}"
     for pattern, reason in BLOCK:
         if re.search(pattern, text, re.IGNORECASE):
             return "block", f"Blocked: {reason}"
     if skips_hooks(text):
         return "block", ("Blocked: skipping or re-pointing the git hooks: never. They keep personal data out of the "
                          "public repo. Fix what they report.")
-    if guarded_write(text):
-        return "block", "Blocked: writing to git's configuration or the project's guards: only the user changes them."
+    # (the user 2026-11-29: a write to the guards asks - answered from the phone too; git's own files and the full
+    # check's record stay blocked)
+    guard_write = guarded_write(text)
+    if guard_write and names_git_internal(text):
+        return "block", ("Blocked: writing to git's own files or the full check's record (.git, .claude/last-check.json): "
+                         "never from the shell.")
     if gh_writes(text):
         return "block", ("Blocked: only reading with gh here: what it posts or changes isn't checked for personal "
                          "data. Write it out for the user; a Release comes only from release.ps1.")
     asks, blocks = [], []
+    if guard_write:  # (asked in auto mode too, as an "auto-ask" ASK)
+        asks.append("This writes to the project's guards (hooks, scripts, settings, the push audit's exceptions): the "
+                    "user confirms; Claude names the file and what changes first.")
     for pattern, reason, *options in ASK:
         if re.search(pattern, text, re.IGNORECASE):
             (blocks if unattended and "auto-ask" not in options else asks).append(
@@ -1053,7 +1213,9 @@ def decide(
             if policy == "read-only"
             else "This git command needs the user's confirmation."
         )
-        (blocks if unattended else asks).append(f"{', '.join(writes)}: {who}")
+        # (git apply and git branch -d alone ask even then: auto_ask_git)
+        unasked = unattended and not git_writes_auto_ask(command, policy)
+        (blocks if unasked else asks).append(f"{', '.join(writes)}: {who}")
     if blocks:
         return "block", (
             f"Blocked: {' '.join(blocks)} Claude Code is in a mode that does not "
@@ -1072,8 +1234,9 @@ def main() -> int:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8", errors="replace"))
         mode = data.get("permission_mode") if isinstance(data, dict) else None
         unattended = isinstance(mode, str) and mode not in ATTENDED_MODES
-        command = (data.get("tool_input") or {}).get("command") or ""
-        decision = decide(command, git_policy(), unattended)
+        tool_input = data.get("tool_input") or {}
+        command = tool_input.get("command") or ""
+        decision = decide(command, git_policy(), unattended, bool(tool_input.get("run_in_background")))
     except Exception as error:  # noqa: BLE001 - fail closed, whatever it was.
         decision = (
             "block" if unattended else "ask",

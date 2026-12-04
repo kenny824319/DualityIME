@@ -113,6 +113,8 @@ try {
                "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll",
                "uninstall.exe", "icon.ico", "settings-system.ps1", "language.ps1", "uninstall.ps1", "user.ps1", "remove-pime.ps1",
                "data\lexicon.txt", "data\names.txt", "data\bigram.bin", "data\lm.bin", "data\english.txt", "data\english_tech.txt", "data\after_english.txt", "data\LICENSE-McBopomofo.txt",
+               # stand-in readings (#106) and the MOE dictionary's licence
+               "data\standin_readings.txt", "data\LICENSE-MOE-dict.txt",
                # English completion (#40): its words and their licence
                "data\english_complete.txt", "data\LICENSE-english-complete.txt",
                # 日文 (#36): Mozc's dictionary, connection costs, 文節 rules, romaji table and licence

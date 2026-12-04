@@ -411,7 +411,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
             away_doc_.Reset();
             if (back) {
                 debug("focus: back to the same document, the composition goes on");
-                last_end_ok_ = last_tip_ok_ = false;  // the text may be in another window now (cell -> editor)
+                last_end_ok_ = last_tip_ok_ = last_comp_ok_ = false;  // the text may be in another window now (cell -> editor)
                 ComPtr<ITfContext> c = comp_context_;
                 edit(c.Get(), [this, c](TfEditCookie ec) {
                     if (composition_) place_ui(ec, c.Get());
@@ -829,6 +829,10 @@ bool TextService::password_field(ITfContext* ctx) {
 }
 
 bool TextService::test_key_down(ITfContext* ctx, WPARAM vk, LPARAM lp) {
+    // (the same Ctrl+V seen again - OnTestKeyDown, then key_down running this first - takes the text read the first
+    // time: no second read that another program holding the clipboard could fail, findings #432 #442)
+    const bool same_paste = paste_ready_ && vk == 'V' && lp == paste_lp_;
+    paste_ready_ = false;
     // a key while the focus is nowhere: not Excel's move into the cell (it is back before the next key),
     // so what was being typed ends there, as before
     if (away_doc_) leave_field();
@@ -881,6 +885,13 @@ bool TextService::test_key_down(ITfContext* ctx, WPARAM vk, LPARAM lp) {
         return false;
     }
     if (down(VK_CONTROL) || down(VK_MENU)) {
+        // Ctrl+V while typing (#107): the clipboard's text goes in at the caret, by the engine - an app pasting into the
+        // text being typed puts it anywhere or nowhere (Chrome, Discord, Windows Terminal)
+        if (same_paste || paste_key(ctx, vk)) {
+            paste_ready_ = true;
+            paste_lp_ = lp;
+            return true;
+        }
         // Ctrl + , . ; ' [ ] ...: their full-width marks, if that setting is on (not in 英 mode, nor
         // where nothing can be typed); every other combination is the app's shortcut (Ctrl+C, Alt+Tab...)
         bool mark = ctrl_punct_key(ctx, vk, lp);
@@ -930,10 +941,74 @@ bool TextService::ctrl_punct_key(ITfContext* ctx, WPARAM vk, LPARAM lp) {
     static const wchar_t CONTROL_KEYS[] = L"[]\\^_";
     held_unseen_ = 0;
     if (!cfg_.ctrl_punct || !down(VK_CONTROL) || down(VK_MENU)) return false;
-    wchar_t ch = char_of(vk, lp);
+    wchar_t ch = ctrl_mark_char(vk, lp);
     if (!ch || !wcschr(KEYS, ch)) return false;
     if (wcschr(CONTROL_KEYS, ch) && in_terminal(ctx)) return false;
     return lone_chord(vk);
+}
+
+namespace {
+// The clipboard's text (CF_UNICODETEXT), or nothing: no text there (a picture, files) or the clipboard held by another
+// program right now
+bool clipboard_text(std::wstring& out) {
+    out.clear();
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(nullptr)) return false;
+    bool ok = false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            size_t cap = GlobalSize(h) / sizeof(wchar_t), n = 0;
+            while (n < cap && p[n]) ++n;  // (the text ends at its 0, or at the memory's end)
+            out.assign(p, n);
+            ok = true;
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return ok && !out.empty();
+}
+
+// Programs with a terminal of their own in a window like a web page's (VS Code...: the class tells no terminal): several
+// lines pasted there stay theirs, as in 3.3.1 (#107 findings #373, the user 2026-11-30: 「多行維持 3.3.1」) - the input
+// method sending them would run each line as a command, skipping the terminal's warning. This process's own file name:
+// the input method runs inside the program
+bool embeds_terminal() {
+    static const wchar_t* const APPS[] = {L"code.exe", L"code - insiders.exe", L"cursor.exe", L"windsurf.exe",
+                                          L"vscodium.exe", L"codium.exe"};
+    wchar_t path[MAX_PATH] = L"";
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    for (auto* app : APPS)
+        if (_wcsicmp(name, app) == 0) return true;
+    return false;
+}
+}  // namespace
+
+bool TextService::paste_key(ITfContext* ctx, WPARAM vk) {
+    // Ctrl+V alone (not Ctrl+Shift+V, nor with Alt or another key of a shortcut held) while Chinese is being typed, the
+    // symbol keyboard and 快速填入 closed: the engine puts the clipboard's text in (one line of up to 500 characters) or
+    // sends what is before the caret with it (more) - #107, the user 2026-11-29. Several lines in a terminal stay the
+    // terminal's: it pastes them itself (it warns first; a line break there is Enter). No text: the app's, as ever
+    if (vk != 'V' || !down(VK_CONTROL) || down(VK_MENU) || down(VK_SHIFT) || down(VK_LWIN) || down(VK_RWIN)) return false;
+    if (en() || pure_ja() || state_.composition.empty() || state_.symbol_page >= 0 || state_.fill_open) return false;
+    if (!lone_chord(vk)) return false;
+    if (!clipboard_text(paste_text_)) return false;
+    bool lines = paste_text_.find_first_of(L"\r\n") != std::wstring::npos;
+    if (lines && (in_terminal(ctx) || embeds_terminal())) return false;
+    return true;
+}
+
+wchar_t TextService::ctrl_mark_char(WPARAM vk, LPARAM lp) {
+    // #112 (the user 2026-11-30: Ctrl+1 went to the browser, no ！): Ctrl + 1 6 9 0 of the row of digits - not the
+    // number pad - without Shift type what Ctrl + Shift + them does (！……（）); any other key its own character
+    if (!down(VK_SHIFT)) {
+        if (vk == '1') return L'!';
+        if (vk == '6') return L'^';
+        if (vk == '9') return L'(';
+        if (vk == '0') return L')';
+    }
+    return char_of(vk, lp);
 }
 
 bool TextService::lone_chord(WPARAM vk) {
@@ -1014,12 +1089,20 @@ bool TextService::key_down(ITfContext* ctx, WPARAM vk, LPARAM lp) {
         show_mode(which == "hira" ? L"あ" : which == "kata" ? L"ア" : L"自動");
         return true;
     }
+    if (paste_ready_) {  // Ctrl+V while typing (#107): the clipboard's text test_key_down just read (findings #432)
+        paste_ready_ = false;
+        Json req = Json::object();
+        req["op"] = Json("paste");
+        req["text"] = Json(narrow(paste_text_));
+        call(ctx, req);
+        return true;
+    }
     if (ctrl_punct_key(ctx, vk, lp)) {
         // (it sends a mark at the caret: 接續前文選字's context checked first, or the mark would pass the next check, #37)
         if (state_.composition.empty()) check_context(ctx);
         Json req = Json::object();
         req["op"] = Json("ctrl_punct");
-        req["ch"] = Json(narrow(std::wstring(1, char_of(vk, lp))));
+        req["ch"] = Json(narrow(std::wstring(1, ctrl_mark_char(vk, lp))));
         call(ctx, req);
         return true;
     }
@@ -1454,7 +1537,7 @@ bool TextService::start_composition(TfEditCookie ec, ITfContext* ctx, ITfRange* 
         return false;
     composition_ = comp;
     comp_context_ = ctx;
-    last_end_ok_ = last_tip_ok_ = false;
+    last_end_ok_ = last_tip_ok_ = last_comp_ok_ = false;
     watch_layout(ctx);
     ask_position(ctx);
     return true;
@@ -1768,6 +1851,19 @@ void TextService::place_ui(TfEditCookie ec, ITfContext* ctx) {
             }
         }
     }
+    // (#102, GitHub Issue #13: an app that told where the text is and just cannot now - Discord on a second screen, still
+    // laying it out - the candidate box stays where it was last put right in this text, as the hint does (last_end_rc_),
+    // not at the guesses below, which put it at the window's left edge for a moment; one that never told: as before)
+    if (have_comp) {
+        last_comp_rc_ = comp_rc;
+        last_comp_ok_ = true;
+    } else if (composition_ && last_comp_ok_) {
+        RECT caret{};  // (a system caret still goes first, as before: it follows a scroll or a moved window - findings #275)
+        if (!system_caret_rect(caret)) {
+            comp_rc = last_comp_rc_;
+            have_comp = true;
+        }
+    }
     // nothing being typed (快速填入 opened, the symbol keyboard): the system caret as before (Notepad), else where the app
     // says the caret is through TSF (#45: Chrome and Edge have no system caret, and the box went to the window's bottom
     // left), else IMM32 and the window's bottom (caret_rect). While typing with no place for the text: as before #45
@@ -1805,7 +1901,7 @@ void TextService::place_ui(TfEditCookie ec, ITfContext* ctx) {
         out.right = out.left + (wide_char(state_.composition[at]) ? 2 : 1) * cw;
         return true;
     };
-    if (!len) last_end_ok_ = last_tip_ok_ = false;
+    if (!len) last_end_ok_ = last_tip_ok_ = last_comp_ok_ = false;
     RECT rc{};
     bool exact_end = len && rect_of(len - 1, rc);
     if (exact_end) {
@@ -1860,7 +1956,15 @@ void TextService::place_ui(TfEditCookie ec, ITfContext* ctx) {
     }
     if (!state_.hint.empty() && state_.candidates.empty() && state_.symbol_page < 0) {
         if (!hint_win_) hint_win_ = std::make_unique<HintWindow>();
-        hint_win_->show(state_.hint, end_rc, 0, line_rect || !exact_end);
+        // (after the last character; with the caret inside - a bracket Tab closes there, #97 findings #260 - after the
+        // character before the caret, where Tab puts it)
+        RECT hint_rc = end_rc;
+        bool rough = line_rect || !exact_end;
+        if (state_.cursor > 0 && state_.cursor < len && rect_of(state_.cursor - 1, rc)) {
+            hint_rc = rc;
+            rough = false;
+        }
+        hint_win_->show(state_.hint, hint_rc, 0, rough);
     } else if (hint_win_) {
         hint_win_->hide();
     }

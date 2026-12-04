@@ -63,10 +63,13 @@ Check "sync develop fast-forward" ((Get-SyncDevelopCommands -DevelopIsAncestor $
 Check "sync develop merge" ((Get-SyncDevelopCommands -DevelopIsAncestor $false) -join " | ") "git checkout develop | git merge main | git push origin develop | git checkout main"
 
 # where the release notes start: main from the last stable release, not the nearest (pre-release) tag
-Check "notes base develop" (Get-NotesBase -Channel develop -Nearest "v3.0.6" -LatestStable "v3.0.0") "v3.0.6"
-Check "notes base main" (Get-NotesBase -Channel main -Nearest "v3.0.6" -LatestStable "v3.0.0") "v3.0.0"
-Check "notes base main, no stable" (Get-NotesBase -Channel main -Nearest "v3.0.6" -LatestStable "") "v3.0.6"
-Check "notes base none" (Get-NotesBase -Channel main -Nearest "" -LatestStable "") ""
+Check "draft tags develop" (Get-DraftTagMatch -Channel develop) "v*"
+Check "draft tags main" (Get-DraftTagMatch -Channel main) "v*.*.0"
+# (what the main pattern picks: the releases of main, never a develop one, v3.3.10 neither - on fixed names, not this
+# clone's tags: a clone without them checked nothing, /code-review high findings #311)
+$names = @("v3.2.2", "v3.3.0", "v3.3.1", "v3.3.10", "v3.10.0", "v4.0.0", "v4.0.10")
+Check "draft tags main, release tags only" (($names | Where-Object { $_ -like (Get-DraftTagMatch -Channel main) }) -join ",") "v3.3.0,v3.10.0,v4.0.0"
+Check "draft tags develop, every tag" (($names | Where-Object { $_ -like (Get-DraftTagMatch -Channel develop) }) -join ",") ($names -join ",")
 
 # release notes
 # (whole commit messages, newest first: one line per item, trailers and the version bump left out)
@@ -76,6 +79,20 @@ Check "notes crlf" (Get-ReleaseNotes -Version "3.0.1" -Messages @(" * a`r`n * b`
 Check "notes no bump" (Get-ReleaseNotes -Version "3.0.2" -Messages @(" * 版本 3.0.2`n`nCo-Authored-By: x <y>", " * a")) " * a"
 Check "notes only bump" (Get-ReleaseNotes -Version "3.0.2" -Messages @(" * 版本 3.0.2")) "兩儀輸入法 3.0.2"
 Check "notes other format" (Get-ReleaseNotes -Version "3.0.1" -Messages @("fix the thing`n`nsome body text", "")) "fix the thing"
+# #93: the grouped draft (messages newest first in, oldest first out, each one's items in their order; internal items
+# and the version bump out), the hash the user's yes is recorded with, and publish's check of it
+Check "draft groups" (Get-NotesDraft -Version "3.3.2" -Messages @(" * 問題修正。b`n + 新增 c`n * 開發工具：x", " * a`n + d`n * 版本 3.3.2")) `
+    "## 3.3.2 重點`n`n### 新功能`n- d`n- c`n`n### 改進`n- a`n`n### 問題修正`n- b"
+Check "draft none" (Get-NotesDraft -Version "3.3.2" -Messages @()) "## 3.3.2 重點"
+Check "draft internal only" (Get-NotesDraft -Version "3.3.2" -Messages @(" * 實機測試：x`n * 開發工具：y")) "## 3.3.2 重點"
+Check "notes hash" (Get-NotesHash "a`nb") "7e18f737311b"  # (py: hashlib.sha256(b"a\nb").hexdigest()[:12])
+Check "notes hash crlf" (Get-NotesHash "a`r`nb") "7e18f737311b"
+Check "approval no notes" ([bool]((Get-NotesApprovalProblem -ApprovalsText "" -Version "3.3.2" -NotesText "" -NotesPath "n.md") -like "n.md is missing*")) $true
+Check "approval none" ([bool]((Get-NotesApprovalProblem -ApprovalsText "" -Version "3.3.2" -NotesText "a`nb" -NotesPath "n.md") -like "*not said yes*sha 7e18f737311b*")) $true
+Check "approval other version" ([bool]((Get-NotesApprovalProblem -ApprovalsText '{"3.3.1": {"sha": "7e18f737311b"}}' -Version "3.3.2" -NotesText "a`nb" -NotesPath "n.md") -like "*not said yes*")) $true
+Check "approval ok" (Get-NotesApprovalProblem -ApprovalsText '{"3.3.2": {"sha": "7e18f737311b", "time": "t"}}' -Version "3.3.2" -NotesText "a`r`nb" -NotesPath "n.md") ""
+Check "approval changed" ([bool]((Get-NotesApprovalProblem -ApprovalsText '{"3.3.2": {"sha": "000000000000"}}' -Version "3.3.2" -NotesText "a`nb" -NotesPath "n.md") -like "*changed after the user said yes*")) $true
+Check "approval bad json" ([bool]((Get-NotesApprovalProblem -ApprovalsText "{" -Version "3.3.2" -NotesText "a`nb" -NotesPath "n.md") -like "*not said yes*")) $true
 # a merge commit's message is git's, not an item (3.2.2 shipped "Merge branch 'distilled-lm' into develop")
 Check "notes merge" (Get-ReleaseNotes -Version "3.2.2" -Messages @("Merge branch 'distilled-lm' into develop", " * a")) " * a"
 Check "notes merge only" (Get-ReleaseNotes -Version "3.2.2" -Messages @("Merge remote-tracking branch 'origin/main' into develop`n`n * b")) "兩儀輸入法 3.2.2"

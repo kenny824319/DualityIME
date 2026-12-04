@@ -11,6 +11,8 @@
 // {WAIT} (half a second), {^,} (Ctrl + a key, with Shift if its character needs it), {^^,} (the same
 // with F13 held as well), {+INS} / {-INS} (Insert down only / up only; F13, F24 too), {PAUSE 11} (11 seconds),
 // {UNSEEN INS} (the shared key record forgets Insert, #73), {HINT} (the line fails unless the hint box is up).
+// {PASTE:text}: the text put in the clipboard, then Ctrl+V (#107; \n in it: a line break) - the clipboard's own text is
+// put back when the test ends.
 // A key {+X} leaves down is let go at the line's end, and before the test leaves early.
 // Lines starting with # are comments. In the expected text {NL} is a line break.
 // A line starting with {PAGE}: the keys go to a window like a web page with no text box in
@@ -91,11 +93,57 @@ static LRESULT CALLBACK page_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// {PASTE:...} (#107): the clipboard's text before the first one, put back when the test ends
+static bool g_clip_saved = false, g_clip_had = false;
+static std::wstring g_clip_text;
+
+static bool set_clipboard(const std::wstring& t) {
+    if (!OpenClipboard(g_main)) return false;
+    bool ok = false;
+    if (EmptyClipboard()) {
+        if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t))) {
+            if (auto* d = static_cast<wchar_t*>(GlobalLock(h))) {
+                std::copy(t.begin(), t.end(), d);
+                d[t.size()] = 0;
+                GlobalUnlock(h);
+                ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+            }
+            if (!ok) GlobalFree(h);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+static void save_clipboard() {
+    if (g_clip_saved) return;
+    g_clip_saved = true;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_main)) return;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+        if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            g_clip_text = p;
+            g_clip_had = true;
+            GlobalUnlock(h);
+        }
+    CloseClipboard();
+}
+
+static void restore_clipboard() {
+    if (!g_clip_saved) return;
+    g_clip_saved = false;
+    if (g_clip_had) set_clipboard(g_clip_text);
+    else if (OpenClipboard(g_main)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+}
+
 static void send(std::vector<std::pair<WORD, bool>> events) {  // (vk, up)
     if (GetForegroundWindow() != g_main) {  // never type into another window
         std::printf("stopped: the test window lost the focus\n");
         std::fflush(stdout);
         let_go_held();
+        restore_clipboard();
         ExitProcess(3);
     }
     std::vector<INPUT> in;
@@ -506,6 +554,25 @@ int wmain(int argc, wchar_t** argv) {
                 else if (name == "CBACK") send({{VK_LCONTROL, false}, {VK_BACK, false}, {VK_BACK, true}, {VK_LCONTROL, true}});
                 else if (name == "SSPACE") tap(VK_SPACE, true);
                 else if (name == "WAIT") pump(500);
+                else if (name.rfind("PASTE:", 0) == 0) {
+                    // the text into the clipboard (\n: a line break, \r\n as Windows keeps it), then Ctrl+V
+                    sz::ustr u = sz::from_utf8(name.substr(6));
+                    std::wstring t;
+                    for (size_t k = 0; k < u.size(); ++k) {
+                        if (u[k] == U'\\' && k + 1 < u.size() && u[k + 1] == U'n') {
+                            t += L"\r\n";
+                            ++k;
+                        } else if (u[k] >= 0x10000) {
+                            t += static_cast<wchar_t>(0xD800 + ((u[k] - 0x10000) >> 10));
+                            t += static_cast<wchar_t>(0xDC00 + ((u[k] - 0x10000) & 0x3FF));
+                        } else {
+                            t += static_cast<wchar_t>(u[k]);
+                        }
+                    }
+                    save_clipboard();
+                    if (!set_clipboard(t)) g_note += " [the clipboard could not be set]";
+                    send({{VK_LCONTROL, false}, {'V', false}, {'V', true}, {VK_LCONTROL, true}});
+                }
                 else if (name == "SHOT") {
                     pump(300);
                     shot();
@@ -575,6 +642,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     let_go_held();
+    restore_clipboard();
     if (tm) tm->Deactivate();
     std::printf("%d passed, %d failed\n", passed, failed);
     DestroyWindow(main);

@@ -119,6 +119,22 @@ static class SettingsTest {
             // with 注音自動校正 on, off here: not listed, not counted)
             Check("remembered counts", (int)state["remembered"] == 3 + 1 + 2 && (int)state["rememberedEmails"] == 2, json.Serialize(state));
             Check("no user_simplified.json: no Simplified count", state["rememberedSimplified"] == null, json.Serialize(state));
+            // (#101: 日文's rows counted apart, never in the Chinese count - the page shows them while 日文輸入 is on)
+            Check("no Japanese memory: 日文 0", (int)state["rememberedJa"] == 0, json.Serialize(state));
+            string jaPicks101 = Path.Combine(dir, "ja_picks.json"), cfg101 = Path.Combine(dir, "config.json");
+            File.WriteAllText(jaPicks101, "{\"picks\": {\"はし\": {\"箸\": 1}}}", new UTF8Encoding(false));
+            // (日文輸入 on - before #101 it was then added to the first number: findings #271)
+            string cfgBefore101 = File.Exists(cfg101) ? File.ReadAllText(cfg101, Encoding.UTF8) : null;
+            var c101 = cfgBefore101 != null ? (Dictionary<string, object>)json.DeserializeObject(cfgBefore101)
+                                            : new Dictionary<string, object>();
+            c101["ja_enabled"] = true;
+            File.WriteAllText(cfg101, json.Serialize(c101), new UTF8Encoding(false));
+            state = (Dictionary<string, object>)call("state", null);
+            Check("a Japanese pick counted apart, 日文輸入 on", (int)state["rememberedJa"] == 1 &&
+                  (int)state["remembered"] == 3 + 1 + 2, json.Serialize(state));
+            if (cfgBefore101 != null) File.WriteAllText(cfg101, cfgBefore101, new UTF8Encoding(false));
+            else File.Delete(cfg101);
+            File.Delete(jaPicks101);
             // 記憶清單 (#65): 刪除 appends to forget_list; the count leaves out at once what the engine is about to remove
             int added = (int)call("forgetMemory", new Dictionary<string, object> { { "items", new object[] {
                 new object[] { "email", "me@example.com", "" }, new object[] { "pick", "ㄅㄨˋ", "布" } } } });
@@ -190,7 +206,7 @@ static class SettingsTest {
                 fixture = Path.Combine(fixture, "tests", "data", "memory_list");
                 string mdir = Path.Combine(dir, "memory_list");
                 Directory.CreateDirectory(mdir);
-                foreach (string name in new[] { "user.json", "keys.json", "user_simplified.json", "config.json", "punct.json", "ja_picks.json", "ja_phrases.json" })
+                foreach (string name in new[] { "user.json", "keys.json", "user_simplified.json", "config.json", "punct.json", "ja_picks.json", "ja_phrases.json", "zh_fragments.json", "context.json" })
                     File.Copy(Path.Combine(fixture, name), Path.Combine(mdir, name), true);
                 var want = (Dictionary<string, object>)json.DeserializeObject(File.ReadAllText(Path.Combine(fixture, "expected.json"), Encoding.UTF8));
                 want.Remove("_about");
@@ -387,10 +403,17 @@ static class SettingsTest {
             var r = (List<object>)call("readings", new Dictionary<string, object> { { "words", new object[] { "台灣", "你好嗎", "㐀㐁" } } });
             Check("填入注音 from the lexicon", (string)r[0] == "ㄊㄞˊ ㄨㄢ" && ((string)r[1]).Split(' ').Length == 3 && (string)r[2] == "",
                   string.Join(" | ", r));
-            // a word mixing English with Chinese: the 注音 of its Chinese characters alone (#13)
-            r = (List<object>)call("readings", new Dictionary<string, object> { { "words", new object[] { "PQC功能", "iPhone15手機", "PQC 台灣" } } });
-            Check("填入注音 of a mixed word: its Chinese characters", (string)r[0] == "ㄍㄨㄥ ㄋㄥˊ" && (string)r[1] == "ㄕㄡˇ ㄐㄧ" &&
-                  (string)r[2] == "ㄊㄞˊ ㄨㄢ", string.Join(" | ", r));
+            // a word mixing English with Chinese, or Chinese with 注音文: the whole word, its Chinese characters as 注音 and the
+            // rest as it is (#104, the user 2026-11-29: AMI新功能 -> AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, 好ㄉ -> ㄏㄠˇㄉ)
+            r = (List<object>)call("readings", new Dictionary<string, object> { { "words", new object[] { "PQC功能", "iPhone15手機", "PQC 台灣", "好ㄉ", "AMI新功能" } } });
+            Check("填入注音 of a mixed word: the whole word", (string)r[0] == "PQCㄍㄨㄥ ㄋㄥˊ" && (string)r[1] == "iPhone15ㄕㄡˇ ㄐㄧ" &&
+                  (string)r[2] == "PQC ㄊㄞˊ ㄨㄢ" && (string)r[3] == "ㄏㄠˇㄉ" && (string)r[4] == "AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ",
+                  string.Join(" | ", r));
+            // (findings #348, the user 2026-11-29: a first-tone syllable then 注音文 - a space between, else ㄊㄚㄚ reads as the
+            // 注音 of 他 alone)
+            r = (List<object>)call("readings", new Dictionary<string, object> { { "words", new object[] { "他ㄚ", "好ㄉ" } } });
+            Check("填入注音: a space after a first-tone syllable before 注音文", (string)r[0] == "ㄊㄚ ㄚ" && (string)r[1] == "ㄏㄠˇㄉ",
+                  string.Join(" | ", r));
 
             // 匯出與匯入: one file; importing merges into what is here, the memory through import-memory.json
             File.WriteAllText(Path.Combine(dir, "user.json"),
@@ -570,13 +593,13 @@ static class SettingsTest {
             Check("a photo with EXIF orientation 6 is turned upright", got == "tip.jpg" &&
                   sizeOf(Path.Combine(looks, "tip.jpg")) == new System.Drawing.Size(200, 300), got);
             bool refusedBmp = false;
-            try { b.ImportImage(picture("x.bmp", 10, 10, System.Drawing.Imaging.ImageFormat.Bmp), "all"); } catch (Exception e) { refusedBmp = e.Message == "請選擇 JPG、PNG 或 GIF 圖片"; }
+            try { b.ImportImage(picture("x.bmp", 10, 10, System.Drawing.Imaging.ImageFormat.Bmp), "all"); } catch (Exception e) { refusedBmp = e.Message == "請選擇 JPG、PNG、GIF 或 WebP 圖片"; }
             Check("a BMP is refused", refusedBmp, "");
             // 動圖 (#56): an animated GIF or APNG is copied as it is (re-encoding would stop it), a one-frame GIF becomes a
-            // PNG as other stills; too large (file, frames, long side, or its frames together) is refused; the slot's
-            // other files go
+            // PNG as other stills; one with a long side over 1200 is shrunk into an APNG (#118), whatever its file size;
+            // too many frames, or frames too large together, refused; the slot's other files go
             Func<string, byte[], string> file_of = (name, bytes) => { string p = Path.Combine(pics, name); File.WriteAllBytes(p, bytes); return p; };
-            string tooBig = "動圖太大，請換一張檔案較小、張數較少的";
+            string tooBig = "動圖太大，請換一張張數較少或畫面較小的";
             Func<string, string, string> refusal = (path, slot) => {
                 try { b.ImportImage(path, slot); return null; } catch (Exception e) { return e.Message; }
             };
@@ -599,14 +622,123 @@ static class SettingsTest {
             Check("an APNG of one frame is a still: saved again as PNG", got == "bar.png" &&
                   !File.ReadAllBytes(Path.Combine(looks, "bar.png")).SequenceEqual(Apng(24, 16, 1, 0)), got);
             string r1 = refusal(file_of("many.gif", AnimGif(4, 4, 301, 0, 0)), "mode");
-            string r2 = refusal(file_of("wide.gif", AnimGif(1300, 10, 2, 0, 0)), "mode");
-            string r3 = refusal(file_of("heavy.gif", AnimGif(4, 4, 2, 0, 21 << 20)), "mode");
             string r4 = refusal(file_of("huge.png", Apng(1200, 1200, 13, 0, 1)), "mode");  // (13 x 5.76 MB over 64 MB)
+            Check("an animation of 301 frames, or frames over 64 MB together, is refused", r1 == tooBig && r4 == tooBig, r1 + " | " + r4);
+            Check("a refused animation leaves the slot as it was",
+                  !File.Exists(Path.Combine(looks, "mode.gif")) && !File.Exists(Path.Combine(looks, "mode.png")), "");
             string r5 = refusal(file_of("fine.png", Apng(1200, 1200, 11, 0, 1)), "mode");  // (11: 63 MB)
-            Check("an animation of 301 frames, 1300 px, over 20 MB, or frames over 64 MB together is refused",
-                  r1 == tooBig && r2 == tooBig && r3 == tooBig && r4 == tooBig, r1 + " | " + r2 + " | " + r3 + " | " + r4);
             Check("frames of 63 MB together are taken", r5 == null && File.Exists(Path.Combine(looks, "mode.png")), r5);
-            Check("a refused animation leaves the slot as it was", !File.Exists(Path.Combine(looks, "mode.gif")), "");
+            // (#118: no file size limit - a GIF over 20 MB within the rest is copied as it is)
+            byte[] heavy = AnimGif(4, 4, 2, 0, 21 << 20);
+            got = b.ImportImage(file_of("heavy.gif", heavy), "mode");
+            Check("an animated GIF over 20 MB is copied as it is", got == "mode.gif" &&
+                  File.ReadAllBytes(Path.Combine(looks, "mode.gif")).SequenceEqual(heavy) && !File.Exists(Path.Combine(looks, "mode.png")), got);
+            // (#118: a long side over 1200 - shrunk into an APNG, its frames composited, delays and plays kept)
+            got = b.ImportImage(file_of("wide.gif", AnimGif(1300, 10, 3, 2, 0)), "mode");
+            ApngRead wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("an animated GIF 1300 px wide becomes a 1200 px APNG, its GIF gone: 3 frames, 100 ms, NETSCAPE 2 played 3 times",
+                  wide != null && wide.W == 1200 && wide.H == 9 && wide.Frames.Count == 3 && wide.Plays == 3 &&
+                  wide.Delays.All(ms => ms == 100) && !File.Exists(Path.Combine(looks, "mode.gif")), got + " " + Describe(wide));
+            got = b.ImportImage(file_of("wide.png", Apng(1300, 20, 3, 2, 4)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("an APNG 1300 px wide becomes a 1200 px APNG: 3 frames, 100 ms, played twice",
+                  wide != null && wide.W == 1200 && wide.H == 18 && wide.Frames.Count == 3 && wide.Plays == 2 &&
+                  wide.Delays.All(ms => ms == 100), got + " " + Describe(wide));
+            // (the later frames of Apng(.., side 4) are 4 x 4 at the corner: composited, the rest stays the first frame's)
+            Check("a shrunk APNG's later frames keep the first frame where they drew nothing",
+                  wide != null && wide.Frames[2].GetPixel(600, 10).ToArgb() == wide.Frames[0].GetPixel(600, 10).ToArgb() &&
+                  wide.Frames[2].GetPixel(1, 1).ToArgb() != wide.Frames[0].GetPixel(1, 1).ToArgb(), Describe(wide));
+            // (findings #465: a GIF's plays from its loop block - none once, NETSCAPE 1 twice; GDI+ says 1 for both)
+            got = b.ImportImage(file_of("once.gif", AnimGif(1300, 10, 2, -1, 0)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            int oncePlays = wide == null ? -1 : wide.Plays;
+            got = b.ImportImage(file_of("twice.gif", AnimGif(1300, 10, 2, 1, 0)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("a shrunk GIF with no loop block plays once, one with NETSCAPE 1 twice", oncePlays == 1 && wide != null && wide.Plays == 2,
+                  oncePlays + " / " + Describe(wide));
+            got = b.ImportImage(file_of("late.gif", LoopAfterFirstImage(AnimGif(1300, 10, 2, 3, 0))), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("a GIF whose loop block comes after its first image plays once, as the IME (WIC) reads it",
+                  wide != null && wide.Plays == 1, Describe(wide));
+            // (findings #471: WIC holds the first application extension - XMP first, NETSCAPE after: played once - and takes
+            // a loop sub-block of any length above 0 with id 1)
+            got = b.ImportImage(file_of("xmp.gif", XmpBeforeLoop(AnimGif(1300, 10, 2, 3, 0))), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            int xmpPlays = wide == null ? -1 : wide.Plays;
+            got = b.ImportImage(file_of("long.gif", LongLoopBlock(AnimGif(1300, 10, 2, 3, 0))), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("a GIF with an XMP block before its loop block plays once; a loop sub-block of length 5 still counts (3: 4 plays)",
+                  xmpPlays == 1 && wide != null && wide.Plays == 4, xmpPlays + " / " + Describe(wide));
+            // (findings #467: a file over the IME's 64 MB (cpp/common/anim_image.cpp MAX_FILE) is written anew as an APNG)
+            got = b.ImportImage(file_of("bulky.gif", AnimGif(4, 4, 2, 0, 65 << 20)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("an animated GIF over 64 MB is written anew as an APNG the IME reads", wide != null && wide.W == 4 && wide.Frames.Count == 2 &&
+                  new FileInfo(Path.Combine(looks, "mode.png")).Length < (1 << 20) && !File.Exists(Path.Combine(looks, "mode.gif")), got + " " + Describe(wide));
+            // (findings #470: an APNG using dispose 1 and 2 and blend over, see-through blocks: each frame as meant, at the middle
+            // of each third - docs/superpowers/items/118/make_test_apng.py)
+            got = b.ImportImage(file_of("ops.png", Convert.FromBase64String(ApngOps)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            int[][][] meant = {
+                new[] { new[] { 255, 0, 0, 255 }, new[] { 0, 0, 0, 0 }, new[] { 0, 255, 0, 128 } },
+                new[] { new[] { 255, 0, 0, 255 }, new[] { 0, 0, 255, 200 }, new[] { 0, 0, 0, 0 } },
+                new[] { new[] { 0, 0, 0, 0 }, new[] { 0, 0, 255, 200 }, new[] { 255, 255, 0, 64 } },
+                new[] { new[] { 255, 0, 0, 255 }, new[] { 0, 0, 0, 0 }, new[] { 0, 255, 0, 128 } } };
+            var opsWrong = new List<string>();
+            for (int fk = 0; wide != null && fk < 4 && fk < wide.Frames.Count; ++fk)
+                for (int third = 0; third < 3; ++third) {
+                    var c = wide.Frames[fk].GetPixel((2 * third + 1) * wide.W / 6, wide.H / 2);
+                    int[] m = meant[fk][third];
+                    // (within 4: GDI+ blends over in premultiplied form - 255 at alpha 200 comes back 252)
+                    bool ok = (c.A == 0 && m[3] == 0) || (Math.Abs(c.R - m[0]) <= 4 && Math.Abs(c.G - m[1]) <= 4 && Math.Abs(c.B - m[2]) <= 4 &&
+                                                         Math.Abs(c.A - m[3]) <= 4);
+                    if (!ok) opsWrong.Add(fk + "/" + third + ": " + c);
+                }
+            Check("a shrunk APNG's dispose and blend ops composite as meant", wide != null && wide.Frames.Count == 4 && opsWrong.Count == 0,
+                  Describe(wide) + " " + string.Join("; ", opsWrong));
+            // (blend over on an opaque canvas: (0, 0, 255, 128) over (255, 0, 0, 255) is about (127, 0, 128, 255); a frame
+            // copied over it instead would leave (0, 0, 255, 128) - code-reviewer's re-check of #470)
+            got = b.ImportImage(file_of("over.png", ApngOver(1300, 20)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            var over = wide != null && wide.Frames.Count == 2 ? wide.Frames[1].GetPixel(600, 9) : System.Drawing.Color.Empty;
+            Check("a shrunk APNG's half see-through frame blended over an opaque one mixes them",
+                  wide != null && Math.Abs(over.R - 127) <= 4 && over.G <= 4 && Math.Abs(over.B - 128) <= 4 && over.A >= 251,
+                  Describe(wide) + " " + over);
+            // WebP (#118): through Windows' own WebP codec - a still as a PNG, an animation as an APNG
+            got = b.ImportImage(file_of("leaf.webp", Convert.FromBase64String(WebpStill)), "notice");
+            Check("a WebP still becomes <slot>.png (no animation)", got == "notice.png" &&
+                  sizeOf(Path.Combine(looks, "notice.png")) == new System.Drawing.Size(40, 30) &&
+                  ApngInfoOf(File.ReadAllBytes(Path.Combine(looks, "notice.png"))) == null, got);
+            got = b.ImportImage(file_of("tall.webp", Convert.FromBase64String(WebpTall)), "notice");
+            Check("a WebP still 2000 px tall is shrunk to 1200 as other stills", got == "notice.png" &&
+                  sizeOf(Path.Combine(looks, "notice.png")) == new System.Drawing.Size(600, 1200), got);
+            got = b.ImportImage(file_of("moving.webp", Convert.FromBase64String(WebpMoving)), "notice");
+            ApngRead mv = got == "notice.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "notice.png"))) : null;
+            Check("an animated WebP becomes an APNG <slot>.png: 4 frames, 200 250 300 350 ms, played 3 times",
+                  mv != null && mv.W == 240 && mv.H == 160 && mv.Frames.Count == 4 && mv.Plays == 3 &&
+                  mv.Delays.SequenceEqual(new[] { 200, 250, 300, 350 }), got + " " + Describe(mv));
+            bool composited = mv != null && mv.Frames.Count == 4;
+            for (int fk = 0; composited && fk < 4; ++fk) {
+                var red = mv.Frames[fk].GetPixel(35 + 50 * fk, 75);
+                var ground = mv.Frames[fk].GetPixel(5, 75);
+                var bar = mv.Frames[fk].GetPixel(100, 20);
+                var corner = mv.Frames[fk].GetPixel(10, 150);
+                composited = red.R == 200 && red.G == 30 && ground.R == 250 && ground.G == 240 && bar.R == 90 && corner.A == 96 &&
+                             (fk == 0 || mv.Frames[fk].GetPixel(35, 75).R == 250);
+            }
+            Check("each frame of the WebP is the whole picture: the square moved, the background and the see-through corner kept",
+                  composited, Describe(mv));
+            Check("the page's preview of a WebP turned APNG is a data:image/png URL",
+                  ((string)call("imageUrl", new Dictionary<string, object> { { "file", "notice.png" } })).StartsWith("data:image/png;base64,"), "");
+            got = b.ImportImage(file_of("wide.webp", Convert.FromBase64String(WebpWide)), "mode");
+            wide = got == "mode.png" ? ReadApng(File.ReadAllBytes(Path.Combine(looks, "mode.png"))) : null;
+            Check("an animated WebP 1300 px wide becomes a 1200 px APNG, played for ever",
+                  wide != null && wide.W == 1200 && wide.H == 18 && wide.Frames.Count == 2 && wide.Plays == 0 &&
+                  wide.Frames[0].GetPixel(600, 9).R == 200 && wide.Frames[1].GetPixel(600, 9).B == 200, got + " " + Describe(wide));
+            string w1 = refusal(file_of("heavy.webp", Convert.FromBase64String(WebpHeavy)), "tip");
+            string w2 = refusal(file_of("many.webp", Convert.FromBase64String(WebpMany)), "tip");
+            Check("an animated WebP of 301 frames, or frames over 64 MB together, is refused", w1 == tooBig && w2 == tooBig, w1 + " | " + w2);
+            string w3 = refusal(file_of("broken.webp", Encoding.ASCII.GetBytes("RIFF\x10\0\0\0WEBPVP8 nothing here")), "tip");
+            Check("a WebP Windows cannot read says so", w3 != null && w3.StartsWith("讀不了這張 WebP 圖片"), w3);
             got = b.ImportImage(file_of("dance2.gif", gif), "keyboard");
             Check("the page's preview of a GIF is a data:image/gif URL",
                   ((string)call("imageUrl", new Dictionary<string, object> { { "file", "keyboard.gif" } })).StartsWith("data:image/gif;base64,"), "");
@@ -772,6 +904,154 @@ static class SettingsTest {
     }
 
     static byte[] Be32(uint v) { return new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; }
+
+    // #118: AnimGif's bytes with its NETSCAPE block moved to right after its first image (legal, rare: WIC's /appext,
+    // as the IME reads a GIF, does not see it there - code-reviewer's re-check of #465)
+    static byte[] LoopAfterFirstImage(byte[] gif) {
+        var b = new List<byte>(gif);
+        int at = 13 + 3 * 128;  // (AnimGif: a 128-colour table)
+        if (b[at] != 0x21 || b[at + 1] != 0xFF) throw new Exception("no loop block where AnimGif writes it");
+        var block = b.GetRange(at, 19);
+        b.RemoveRange(at, 19);
+        int pos = at;  // (past the first frame: its graphic control extension, then its image and data)
+        pos += 8;  // (21 F9 04 .. .. .. .. 00)
+        pos += 10;  // (2C, its descriptor)
+        pos += 1;  // (LZW minimum code size)
+        while (b[pos] != 0) pos += b[pos] + 1;
+        pos += 1;
+        b.InsertRange(pos, block);
+        return b.ToArray();
+    }
+
+    // #118 (findings #471): AnimGif's bytes with an XMP application extension right before its NETSCAPE block
+    static byte[] XmpBeforeLoop(byte[] gif) {
+        var b = new List<byte>(gif);
+        int at = 13 + 3 * 128;
+        if (b[at] != 0x21 || b[at + 1] != 0xFF) throw new Exception("no loop block where AnimGif writes it");
+        var xmp = new List<byte> { 0x21, 0xFF, 0x0B };
+        xmp.AddRange(Encoding.ASCII.GetBytes("XMP DataXMP"));
+        xmp.AddRange(new byte[] { 3, (byte)'a', (byte)'b', (byte)'c', 0 });
+        b.InsertRange(at, xmp);
+        return b.ToArray();
+    }
+
+    // #118 (findings #471): AnimGif's NETSCAPE sub-block 03 01 lo hi made 05 01 lo hi 00 00
+    static byte[] LongLoopBlock(byte[] gif) {
+        var b = new List<byte>(gif);
+        int at = 13 + 3 * 128 + 14;  // (the sub-block's length byte)
+        if (b[at] != 3 || b[at + 1] != 1) throw new Exception("no loop sub-block where AnimGif writes it");
+        b[at] = 5;
+        b.InsertRange(at + 4, new byte[] { 0, 0 });
+        return b.ToArray();
+    }
+
+    // #118 (findings #470): an APNG of 2 frames w x h - opaque red, then (0, 0, 255, 128) with blend over (fcTL blend_op 1)
+    static byte[] ApngOver(int w, int h) {
+        var png = new List<byte> { 0x89, (byte)'P', (byte)'N', (byte)'G', 13, 10, 26, 10 };
+        Action<string, byte[]> chunk = (type, data) => {
+            var body = new List<byte>(Encoding.ASCII.GetBytes(type));
+            body.AddRange(data);
+            png.AddRange(Be32((uint)data.Length));
+            png.AddRange(body);
+            png.AddRange(Be32(Crc32(body.ToArray())));
+        };
+        var ihdr = new List<byte>(); ihdr.AddRange(Be32((uint)w)); ihdr.AddRange(Be32((uint)h)); ihdr.AddRange(new byte[] { 8, 6, 0, 0, 0 });
+        chunk("IHDR", ihdr.ToArray());
+        var actl = new List<byte>(); actl.AddRange(Be32(2)); actl.AddRange(Be32(0));
+        chunk("acTL", actl.ToArray());
+        byte[][] colours = { new byte[] { 255, 0, 0, 255 }, new byte[] { 0, 0, 255, 128 } };
+        uint seq = 0;
+        for (int k = 0; k < 2; ++k) {
+            var fc = new List<byte>(); fc.AddRange(Be32(seq++)); fc.AddRange(Be32((uint)w)); fc.AddRange(Be32((uint)h));
+            fc.AddRange(Be32(0)); fc.AddRange(Be32(0)); fc.AddRange(new byte[] { 0, 1, 0, 10, 0, (byte)k });
+            chunk("fcTL", fc.ToArray());
+            byte[] raw = new byte[(w * 4 + 1) * h];
+            for (int r = 0; r < h; ++r)
+                for (int c = 0; c < w; ++c) Array.Copy(colours[k], 0, raw, r * (w * 4 + 1) + 1 + c * 4, 4);
+            byte[] z = Zlib(raw);
+            if (k == 0) chunk("IDAT", z);
+            else { var fd = new List<byte>(Be32(seq++)); fd.AddRange(z); chunk("fdAT", fd.ToArray()); }
+        }
+        chunk("IEND", new byte[0]);
+        return png.ToArray();
+    }
+
+    // #118: WebP files for the import (docs/superpowers/items/118/make_test_webps.py; Windows has no WebP encoder)
+    const string WebpStill = "UklGRh4AAABXRUJQVlA4TBEAAAAvJ0AHAAdQ2qKUp/+BiOh/AAA=";  // (38 bytes)
+    const string WebpTall = "UklGRngAAABXRUJQVlA4TGwAAAAv58PzAQdQqKKUu/8BIUHi//NGIvqf8Z///Oc///nPf/7zn//85z//+c9//vOf//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//znP//5z3/+85///Oc///nPf/7zn//85z//XwA=";  // (128 bytes)
+    const string WebpMoving = "UklGRioDAABXRUJQVlA4WAoAAAASAAAA7wAAnwAAQU5JTQYAAAAAAAAAAwBBTk1G8AEAAAAAAAAAAO8AAJ8AAMgAAAJWUDhM2AEAAC/vwCcQHyAQIELtKjBkQ0hAfHLHB/8bgQAR6lCHLwKBJNTNVo0/ZEsIjtpIkqQkGe/hV3yWxJIwhz2kiP4LCIpeMAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAICnqqqqqqqqqqqqqqqqql6/WQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAJysZ7u7u7v3fCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+0pbZtm3btm37fQJBTk1GUgAAAAoAAB4AAFAAAB4AAPoAAABWUDhMOgAAAC9QgAcQFyAQSCLZn2c6gUAS0/4AYwlkk5PkvyjnP6B7A6K2bdTRGZrt7kIycO8V0f9QVTtJBgCoT1dBTk1GUgAAACMAAB4AAFAAAB4AACwBAABWUDhMOgAAAC9QgAcQFyAQSCLZn2c6gUAS0/4AYwlkk5PkvyjnP6B7A6K2bdTRGZrt7kIycO8V0f9QVTtJBgCoT1dBTk1GUgAAADwAAB4AAFAAAB4AAF4BAABWUDhMOgAAAC9QgAcQFyAQSCLZn2c6gUAS0/4AYwlkk5PkvyjnP6B7A6K2bdTRGZrt7kIycO8V0f9QVTtJBgCoT1c=";  // (818 bytes)
+    const string WebpWide = "UklGRogAAABXRUJQVlA4WAoAAAACAAAAEwUAEwAAQU5JTQYAAAAAAAAAAABBTk1GKgAAAAAAAAAAABMFABMAAGQAAAJWUDhMEQAAAC8TxQQAB1CPItej/4GI6H8AAEFOTUYqAAAAAAAAAAAAEwUAEwAAZAAAAFZQOEwRAAAALxPFBAAHUI96FLn/gYjofwAA";  // (144 bytes)
+    const string WebpHeavy = "UklGRmICAABXRUJQVlA4WAoAAAACAAAArwQArwQAQU5JTQYAAAAAAAAAAABBTk1GJgAAAAAAAAAAAK8EAK8EAGQAAAJWUDhMDgAAAC+vxCsBBxAR/Q9ERP8DQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQpYj+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQRYn+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQ5Yn+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQhYr+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQJYv+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQxYv+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQZYz+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQBY3+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQpY3+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAAAVlA4TA8AAAAvr8QrAQcQRY7+ByKi/wEAQU5NRigAAAAAAAAAAACvBACvBABkAAACVlA4TA8AAAAvr8QrAQcQ5Y7+ByKi/wEA";  // (618 bytes)
+    const string WebpMany = "UklGRpw4AABXRUJQVlA4WAoAAAACAAAAAwAAAwAAQU5JTQYAAAAAAAAAAABBTk1GJgAAAAAAAAAAAAMAAAMAAGQAAAJWUDhMDgAAAC8DwAAABxAR/Q9ERP8DQU5NRiYAAAAAAAAAAAADAAADAABkAAAAVlA4TA4AAAAvA8AAAAcQGf0PRET/A0FOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEBWI/gciov8BAEFOTUYsAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwTAAAALwPAAAAHEAoBBEBBE/2PERH9DwBBTk1GLAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMEwAAAC8DwAAABxAEkrZ42x/9jyMi+h8AQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQjYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzYj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Yj+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQFYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQnYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzYn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Yn+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQJYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQrYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzYr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Yr+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQNYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQvYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzYv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Yv+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQRYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQzYz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Yz+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQVY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzY3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQ3Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Y3+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQZY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQdY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzY7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQ7Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ/Y7+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQBY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQDY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQFY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQHY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQJY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQLY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQNY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQPY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQRY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQTY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQVY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQXY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQZY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQbY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQdY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQfY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQhY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQjY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQlY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQnY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQpY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQrY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQtY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQvY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQxY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQzY/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ1Y/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ3Y/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ5Y/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ7Y/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAAAVlA4TA8AAAAvA8AAAAcQ9Y/+ByKi/wEAQU5NRigAAAAAAAAAAAADAAADAABkAAACVlA4TA8AAAAvA8AAAAcQ/Y/+ByKi/wEAQU5NRiYAAAAAAAAAAAADAAADAABkAAAAVlA4TA4AAAAvA8AAAAcQEf0PRET/A0FOTUYmAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwOAAAALwPAAAAHEBn9D0RE/wNBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMDwAAAC8DwAAABxAViP4HIqL/AQBBTk1GLAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMEwAAAC8DwAAABxAKAQRAQRP9jxER/Q8AQU5NRiwAAAAAAAAAAAADAAADAABkAAAAVlA4TBMAAAAvA8AAAAcQBJK2eNsf/Y8jIvofAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEC2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEDWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHED2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEEWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEE2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEFWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEF2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEGWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEG2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEHWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEH2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAlZQOEwPAAAALwPAAAAHEIWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEI2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEJWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEJ2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEKWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEK2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHELWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEL2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEMWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEM2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHENWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEN2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEOWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEO2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEPWI/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEP2I/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEAWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAlZQOEwPAAAALwPAAAAHEA2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEBWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEB2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHECWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEC2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEDWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHED2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEEWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEE2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEFWJ/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAFZQOEwPAAAALwPAAAAHEF2J/gciov8BAEFOTUYoAAAAAAAAAAAAAwAAAwAAZAAAAlZQOEwPAAAALwPAAAAHEGWJ/gciov8BAA==";  // (14500 bytes)
+
+    const string ApngOps = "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AMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAEBMiAEAAMSEGAAAQEyIAQAAxIQYAABATIgBAADEhBgAAMC0PoiaBVd0J8yaAAAAGmZjVEwAAAADAAAFFAAAAMgAAAAAAAAAAAABAAoAAa/Rw30AAAXcZmRBVAAAAAR4nO3a0QmAMBAFQWPVlmhXsYVFAiEwU8Fxn8sbFwAca767LwCAP+Ycj88BcKp79wEAAAAAwDkERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAABAUAQAAAAA1rNQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAEBQBAAAAgPUsFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAADJBEQAAAADIBEUAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACATFAEAAAAAARFAAAAAGA9C0UAAAAAIBMUAQAAAIBMUAQAAAAAMkERAAAAAMgERQAAAAAgExQBAAAAgExQBAAAAAAyQREAAAAAyARFAAAAACATFAEAAACAq/oAweUFzthMBpIAAAAaZmNUTAAAAAUAAAUUAAAAyAAAAAAAAAAAAAEACgIAByrjEwAABd5mZEFUAAAABnic7dpBCsMwEATBdV7unyuQFzRCYEyq0FWw52auNbMGAF7o+j0AeKE199MnAMCuz/ZPAAAAAODvCIoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAgKAIAAAAAJxnoQgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAACAoAgAAAADnWSgCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAABkgiIAAAAAkAmKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAJmgCAAAAAAIigAAAADAeRaKAAAAAEAmKAIAAAAAmaAIAAAAAGSCIgAAAACQCYoAAAAAQCYoAgAAAACZoAgAAAAAZIIiAAAAAJAJigAAAABAJigCAAAAAFN9AZGPBQ+VmclbAAAAAElFTkSuQmCC";  // (5910 bytes)
+
+    // #118: an APNG read back - its size, frames (each its fcTL's data made a PNG of its own; the settings tool writes
+    // every frame whole at 0, 0), delays in ms and plays
+    class ApngRead {
+        public int W, H, Plays;
+        public List<System.Drawing.Bitmap> Frames = new List<System.Drawing.Bitmap>();
+        public List<int> Delays = new List<int>();
+    }
+
+    static uint BeAt(byte[] b, int i) { return ((uint)b[i] << 24) | ((uint)b[i + 1] << 16) | ((uint)b[i + 2] << 8) | b[i + 3]; }
+
+    // an APNG's {w, h, frames} from its acTL, or null (a plain PNG)
+    static int[] ApngInfoOf(byte[] b) {
+        for (int pos = 8; pos + 12 <= b.Length;) {
+            int n = (int)BeAt(b, pos);
+            string type = Encoding.ASCII.GetString(b, pos + 4, 4);
+            if (type == "acTL") return new[] { (int)BeAt(b, 16), (int)BeAt(b, 20), (int)BeAt(b, pos + 8) };
+            if (type == "IDAT") return null;
+            pos += 12 + n;
+        }
+        return null;
+    }
+
+    static ApngRead ReadApng(byte[] b) {
+        if (ApngInfoOf(b) == null) return null;
+        var r = new ApngRead { W = (int)BeAt(b, 16), H = (int)BeAt(b, 20) };
+        byte[] ihdr = b.Skip(16).Take(13).ToArray();
+        var parts = new List<List<byte>>();
+        var sizes = new List<int[]>();
+        for (int pos = 8; pos + 12 <= b.Length;) {
+            int n = (int)BeAt(b, pos);
+            string type = Encoding.ASCII.GetString(b, pos + 4, 4);
+            int d = pos + 8;
+            if (type == "acTL") r.Plays = (int)BeAt(b, d + 4);
+            else if (type == "fcTL") {
+                int num = (b[d + 20] << 8) | b[d + 21], den = (b[d + 22] << 8) | b[d + 23];
+                r.Delays.Add(num * 1000 / (den == 0 ? 100 : den));
+                sizes.Add(new[] { (int)BeAt(b, d + 4), (int)BeAt(b, d + 8) });
+                parts.Add(new List<byte>());
+            } else if (type == "IDAT" && parts.Count == 1) parts[0].AddRange(b.Skip(d).Take(n));
+            else if (type == "fdAT" && parts.Count > 0) parts[parts.Count - 1].AddRange(b.Skip(d + 4).Take(n - 4));
+            pos += 12 + n;
+        }
+        for (int i = 0; i < parts.Count; ++i) {
+            var png = new List<byte> { 0x89, (byte)'P', (byte)'N', (byte)'G', 13, 10, 26, 10 };
+            Action<string, byte[]> chunk = (type, data) => {
+                var body = new List<byte>(Encoding.ASCII.GetBytes(type));
+                body.AddRange(data);
+                png.AddRange(Be32((uint)data.Length));
+                png.AddRange(body);
+                png.AddRange(Be32(Crc32(body.ToArray())));
+            };
+            byte[] head = (byte[])ihdr.Clone();
+            Array.Copy(Be32((uint)sizes[i][0]), 0, head, 0, 4);
+            Array.Copy(Be32((uint)sizes[i][1]), 0, head, 4, 4);
+            chunk("IHDR", head);
+            chunk("IDAT", parts[i].ToArray());
+            chunk("IEND", new byte[0]);
+            using (var img = System.Drawing.Image.FromStream(new MemoryStream(png.ToArray())))
+                r.Frames.Add(new System.Drawing.Bitmap(img));
+        }
+        return r;
+    }
+
+    static string Describe(ApngRead r) {
+        return r == null ? "(no APNG)" : r.W + "x" + r.H + " frames " + r.Frames.Count + " plays " + r.Plays + " delays " + string.Join(",", r.Delays);
+    }
 
     static uint Crc32(byte[] data) {
         uint c = 0xFFFFFFFF;

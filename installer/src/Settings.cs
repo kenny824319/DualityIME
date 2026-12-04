@@ -108,14 +108,48 @@ public class SettingsForm : Form {
         if (icon != null) { try { Icon = new Icon(icon); } catch { } }
         float scale = 1f;
         using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f;
-        ClientSize = new Size((int)(1000 * scale), (int)(680 * scale));
+        this.scale = scale;
+        // (#90, the user 2026-11-27 「開啟設定...視窗會固定一個大小? 我覺得太小了」: 1160x760 - every page's grey line on one
+        // line, no scroll bar sideways - or the size the window was left at; never past the screen's working area)
+        Size size = RememberedSize() ?? new Size(1160, 760);
+        ClientSize = new Size((int)(size.Width * scale), (int)(size.Height * scale));
         MinimumSize = new Size((int)(760 * scale), (int)(520 * scale));
+        Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Size = new Size(Math.Max(MinimumSize.Width, Math.Min(Width, work.Width)),
+                        Math.Max(MinimumSize.Height, Math.Min(Height, work.Height)));
         StartPosition = FormStartPosition.CenterScreen;
+        FormClosing += (s, e) => RememberSize();
         BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
         web.Dock = DockStyle.Fill;
         web.DefaultBackgroundColor = BackColor;
         Controls.Add(web);
         Load += async (s, e) => await Start();
+    }
+
+    readonly float scale;
+    const string SizeKey = @"HKEY_CURRENT_USER\Software\DualityIME";  // (with UpdateBranch; uninstall's cleanup removes it)
+
+    // the client size the window was left at, in 96-DPI pixels; null: none kept, or not a sane size
+    static Size? RememberedSize() {
+        try {
+            object w = Registry.GetValue(SizeKey, "SettingsWidth", null), h = Registry.GetValue(SizeKey, "SettingsHeight", null);
+            if (w is int && h is int) {
+                int width = (int)w, height = (int)h;
+                // (any sane size: MinimumSize is the outer frame, so the smallest client is 744x481 or so, and the window
+                // keeps itself at least that big - findings #251)
+                if (width >= 200 && height >= 200 && width <= 10000 && height <= 10000) return new Size(width, height);
+            }
+        } catch { }
+        return null;
+    }
+
+    // kept when closed in its normal state (maximized or minimized: the size it had before is kept)
+    void RememberSize() {
+        if (WindowState != FormWindowState.Normal) return;
+        try {
+            Registry.SetValue(SizeKey, "SettingsWidth", (int)Math.Round(ClientSize.Width / scale), RegistryValueKind.DWord);
+            Registry.SetValue(SizeKey, "SettingsHeight", (int)Math.Round(ClientSize.Height / scale), RegistryValueKind.DWord);
+        } catch { }
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -210,6 +244,7 @@ public class Backend {
     static readonly Dictionary<string, object> Defaults = new Dictionary<string, object> {
         { "autocorrect", false }, { "long_sentence", true }, { "lm_context", true }, { "lm_model", "light" },
         { "lm_context_len_plus", 64 }, { "lm_context_len_max", 64 }, { "punctuation", "half" }, { "space", "half" },
+        { "punct_follow", false }, { "punct_after_zh", "full" }, { "punct_after_en", "half" }, { "punct_after_ja", "full" },  // (#112)
         { "full_width", false }, { "ctrl_full_punct", true }, { "symbols_stay_open", false }, { "preview", "keys_hint" }, { "shift_toggle", true }, { "start_mode", "mixed" },
         { "completion", true }, { "remember_words", true }, { "forget_words", 0 }, { "forget_emails", 0 }, { "forget_list", new object[0] }, { "import_memory", 0 }, { "lookup", true },
         { "lookup_size", "small" }, { "game_keys", true }, { "cand_font", "Microsoft JhengHei UI" },
@@ -277,7 +312,7 @@ public class Backend {
                     return ReadBackup(o.FileName);
                 }
             case "pickImage":  // 自訂外觀 (#22): {file, url} of the photo copied in, or null
-                using (var o = new OpenFileDialog { Filter = "圖片 (*.jpg;*.jpeg;*.png;*.gif)|*.jpg;*.jpeg;*.png;*.gif" }) {
+                using (var o = new OpenFileDialog { Filter = "圖片 (*.jpg;*.jpeg;*.png;*.gif;*.webp)|*.jpg;*.jpeg;*.png;*.gif;*.webp" }) {
                     if (o.ShowDialog(form) != DialogResult.OK) return null;
                     string file = ImportImage(o.FileName, Str(a, "slot"));
                     // (name: the user's file as it was named, shown on the page)
@@ -359,6 +394,7 @@ public class Backend {
             { "remembered", remembered[0] },
             { "rememberedEmails", remembered[1] },
             { "rememberedSimplified", remembered[2] < 0 ? null : (object)remembered[2] },
+            { "rememberedJa", remembered[3] },  // (#101: 日文's rows apart - the page shows them while 日文輸入 is on)
             { "words", ((List<object>)dict["words"]).Count },
             { "shortcuts", ((List<object>)dict["shortcuts"]).Count },
             { "jaWords", ReadJaWords().Count },  // (日文自訂詞彙, #36 plan 7)
@@ -383,18 +419,20 @@ public class Backend {
         }
     }
 
-    // 已記憶項目: { N, M, S } - the rows of 記憶清單 (#65, the user 2026-11-24: the count agrees with the list): N =
-    // 選字 + 英文字 + 按鍵 + 標點 (#83) + 日文 (#36 plan 7: only while 日文輸入 is on - the tab is hidden otherwise),
-    // M = Email, S = 簡體模式, -1 without user_simplified.json (簡體輸出 never used, #32).
+    // 已記憶項目: { N, M, S, J } - the rows of 記憶清單 (#65, the user 2026-11-24: the count agrees with the list): N =
+    // 選字 + 英文字 + 按鍵 + 標點 (#83), M = Email, S = 簡體模式, -1 without user_simplified.json (簡體輸出 never used,
+    // #32), J = 日文 (#101: apart, the page shows it while 日文輸入 is on).
     public int[] RememberedCount() {
-        object on;
-        return RememberedCount(MemoryList(Today()), ReadConfig().TryGetValue("ja_enabled", out on) && on is bool && (bool)on);
+        return RememberedCount(MemoryList(Today()));
     }
 
-    static int[] RememberedCount(Dictionary<string, object> list, bool japanese = false) {
+    // { the Chinese typing habits, e-mails, 簡體's (-1 without its file), 日文's } - 日文 apart (#101, the user 2026-11-28:
+    // 「單獨列出日文」; before it was added to the first, shown as 繁體)
+    static int[] RememberedCount(Dictionary<string, object> list) {
         Func<string, int> n = k => list[k] == null ? -1 : ((List<Dictionary<string, object>>)list[k]).Count;
-        return new[] { n("picks") + n("words") + n("keys") + n("punct") + (japanese ? n("ja") : 0), n("emails"),
-                       n("simplified") };
+        return new[] { n("picks") + n("words") + n("keys") + n("punct") + Math.Max(0, n("tab")) + Math.Max(0, n("context")),
+                       n("emails"), n("simplified"),
+                       Math.Max(0, n("ja")) };
     }
 
     // ---- 記憶清單 (#65): what the memory holds that affects typing, as the engine reads it -------------------------
@@ -592,6 +630,63 @@ public class Backend {
                     jaRows.Add(MemoryRow(part.Kind, k.Key, best, best, k.Key, top, DayOf(days, best), part.Note));
                 }
             }
+        // #80: the fragments Tab suggests (zh_fragments.json, sent twice and more than another way) - engine/lexicon.py
+        // memory_list's "tab"
+        var tabRows = new List<Dictionary<string, object>>();
+        if (!clearHabits) {
+            var frag = ReadData("zh_fragments.json");
+            var fragPicks = Sub(frag, "picks");
+            var fragUsed = Sub(frag, "used");
+            if (fragPicks != null)
+                foreach (var k in fragPicks) {
+                    var bucket = k.Value as Dictionary<string, object>;
+                    if (bucket == null || bucket.Count == 0) continue;
+                    var days = Sub(fragUsed, k.Key);
+                    string best = null;
+                    double top = double.NegativeInfinity, second = double.NegativeInfinity;
+                    foreach (var c in bucket) {
+                        double n = Num(c.Value);
+                        double f = double.IsNaN(n) || n == 0 ? 0 : Faded(n, DayOf(days, c.Key), today);
+                        if (f > top) { second = top; top = f; best = c.Key; }
+                        else if (f > second) second = f;
+                    }
+                    if (best == null || top < CorrectionMinUses || top <= second) continue;
+                    tabRows.Add(MemoryRow("zh_fragment", k.Key, best, best, k.Key.Replace("-", " "), top, DayOf(days, best), ""));
+                }
+        }
+        // #98: a spelling learned across words with its neighbours (context.json, key 讀音|左右鄰字 - ^ the start, $ the
+        // end - sent twice and more than another way): its readings, and the neighbours with one ＿ a character (the
+        // user 2026-11-30: 「有幾個字_就幾個」) - engine/lexicon.py memory_list's "context"
+        var contextRows = new List<Dictionary<string, object>>();
+        if (!clearHabits) {
+            var ctx = ReadData("context.json");
+            var ctxPicks = Sub(ctx, "picks");
+            var ctxUsed = Sub(ctx, "used");
+            if (ctxPicks != null)
+                foreach (var k in ctxPicks) {
+                    var bucket = k.Value as Dictionary<string, object>;
+                    int bar = k.Key.LastIndexOf('|');
+                    // (the two neighbours as characters, not UTF-16 units: one of Extension B and on is two - findings
+                    // #434, as Python's len(around) != 2)
+                    var sides = bar < 0 ? new List<string>() : CodePoints(k.Key.Substring(bar + 1)).ToList();
+                    if (bucket == null || bucket.Count == 0 || bar < 0 || sides.Count != 2) continue;
+                    var days = Sub(ctxUsed, k.Key);
+                    string best = null;
+                    double top = double.NegativeInfinity, second = double.NegativeInfinity;
+                    foreach (var c in bucket) {
+                        double n = Num(c.Value);
+                        double f = double.IsNaN(n) || n == 0 ? 0 : Faded(n, DayOf(days, c.Key), today);
+                        if (f > top) { second = top; top = f; best = c.Key; }
+                        else if (f > second) second = f;
+                    }
+                    if (best == null || top < CorrectionMinUses || top <= second) continue;
+                    string left = sides[0], right = sides[1];
+                    string around = (left == "^" ? "開頭" : left) + new string('＿', best.Count(ch => !char.IsLowSurrogate(ch))) +
+                                    (right == "$" ? "結尾" : right);
+                    contextRows.Add(MemoryRow("context", k.Key, best, best, k.Key.Substring(0, bar).Replace("-", " "), top,
+                                              DayOf(days, best), around));
+                }
+        }
         List<Dictionary<string, object>> simpRows = null;
         if (simpFile) {
             simpRows = new List<Dictionary<string, object>>();
@@ -629,6 +724,7 @@ public class Backend {
             { "picks", Ordered(picks.Where(kept).ToList()) }, { "words", Ordered(words.Where(kept).ToList()) },
             { "emails", Ordered(emails.Where(kept).ToList()) }, { "keys", Ordered(keyRows.Where(kept).ToList()) },
             { "punct", Ordered(punctRows.Where(kept).ToList()) }, { "ja", Ordered(jaRows.Where(kept).ToList()) },
+            { "tab", Ordered(tabRows.Where(kept).ToList()) }, { "context", Ordered(contextRows.Where(kept).ToList()) },
             { "simplified", simpRows }
         };
     }
@@ -865,14 +961,28 @@ public class Backend {
         return Array.IndexOf(ImageExts, ext) >= 0 && Array.IndexOf(ImageSlots, Path.GetFileNameWithoutExtension(name)) >= 0;
     }
 
-    // 動圖 (#56): what an animation copied in may be - its file, its frames, its long side, and its frames composited
-    // together (what the IME keeps of it: cpp/tip/appearance.cpp MAX_ANIM_BYTES; past that it would show a still)
-    const long MaxAnimFile = 20L << 20, MaxAnimBytes = 64L << 20;
+    // 動圖 (#56): what an animation may be - its frames, its long side, and its frames composited together (what the IME
+    // keeps of it: cpp/tip/appearance.cpp MAX_ANIM_BYTES; past that it would show a still). No file size: a GIF or APNG
+    // within these is copied as it is, whatever its size; one with a longer side, and an animated WebP, is shrunk to the
+    // long side and written as an APNG (#118: the user 2026-12-04, 「縮小到1200照樣用」, 「放寬上限」, GIF and APNG too)
+    const long MaxAnimBytes = 64L << 20;
     const int MaxAnimFrames = 300, MaxAnimSide = 1200;
+    // (the IME reads no animation file larger than this - cpp/common/anim_image.cpp MAX_FILE, past it a still: a larger
+    // one is written anew as an APNG, refused if that is larger still - code-reviewer, findings #467)
+    const long MaxAnimFile = 64L << 20;
+    const string AnimTooBig = "動圖太大，請換一張張數較少或畫面較小的";
+    const string NotAnImage = "請選擇 JPG、PNG、GIF 或 WebP 圖片";
+    const string WebpUnreadable = "讀不了這張 WebP 圖片：這台電腦可能沒有 Windows 的 WebP 影像延伸模組（Microsoft Store 可以安裝），或換成 JPG、PNG、GIF";
 
-    static void CheckAnimation(long fileBytes, int w, int h, int frames) {
-        if (fileBytes > MaxAnimFile || frames > MaxAnimFrames || Math.Max(w, h) > MaxAnimSide || (long)w * h * 4 * frames > MaxAnimBytes)
-            throw new Exception("動圖太大，請換一張檔案較小、張數較少的");
+    // {width, height} with the long side shrunk to MaxAnimSide when longer
+    static int[] Fitted(int w, int h) {
+        int longSide = Math.Max(w, h);
+        if (longSide <= MaxAnimSide) return new[] { w, h };
+        return new[] { Math.Max(1, (int)((long)w * MaxAnimSide / longSide)), Math.Max(1, (int)((long)h * MaxAnimSide / longSide)) };
+    }
+
+    static void CheckAnimation(int w, int h, int frames) {
+        if (frames > MaxAnimFrames || (long)w * h * 4 * frames > MaxAnimBytes) throw new Exception(AnimTooBig);
     }
 
     // an APNG's {width, height, frames} (its acTL, before the image data), or null: a PNG of no animation, or none
@@ -910,33 +1020,30 @@ public class Backend {
     }
 
     // copies a JPG or PNG in as <slot>.jpg|png (the slot's other files go), the long side 1200 at most; an animated GIF
-    // or APNG as it is (#56: <slot>.gif, an APNG <slot>.png), within the limits above; a GIF of one frame as a PNG
+    // or APNG as it is (#56: <slot>.gif, an APNG <slot>.png), within the limits above, else shrunk into an APNG (#118);
+    // a GIF of one frame as a PNG; a WebP (#118) a PNG, an animated one an APNG
     public string ImportImage(string source, string slot) {
         if (Array.IndexOf(ImageSlots, slot) < 0) throw new Exception("unknown slot " + slot);
         byte[] bytes = File.ReadAllBytes(source);
+        if (IsWebp(bytes)) return ImportWebp(slot, bytes);
         int[] apng = ApngInfo(bytes);
-        if (apng != null && apng[2] > 1) {
-            CheckAnimation(bytes.Length, apng[0], apng[1], apng[2]);
-            return StoreImage(slot, ".png", bytes);
-        }
+        if (apng != null && apng[2] > 1)
+            return ImportAnimation(slot, ".png", bytes, apng[0], apng[1], apng[2], () => ApngAnim(bytes));
         string ext;
         System.Drawing.Imaging.ImageFormat format;
         using (var ms = new MemoryStream(bytes)) {
             Image img;
-            try { img = Image.FromStream(ms); } catch { throw new Exception("請選擇 JPG、PNG 或 GIF 圖片"); }
+            try { img = Image.FromStream(ms); } catch { throw new Exception(NotAnImage); }
             using (img) {
                 if (img.RawFormat.Equals(System.Drawing.Imaging.ImageFormat.Jpeg)) { ext = ".jpg"; format = System.Drawing.Imaging.ImageFormat.Jpeg; }
                 else if (img.RawFormat.Equals(System.Drawing.Imaging.ImageFormat.Png)) { ext = ".png"; format = System.Drawing.Imaging.ImageFormat.Png; }
                 else if (img.RawFormat.Equals(System.Drawing.Imaging.ImageFormat.Gif)) {
                     int frames = img.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time);
-                    if (frames > 1) {
-                        CheckAnimation(bytes.Length, img.Width, img.Height, frames);
-                        return StoreImage(slot, ".gif", bytes);
-                    }
+                    if (frames > 1) return ImportAnimation(slot, ".gif", bytes, img.Width, img.Height, frames, () => GifAnim(img, bytes));
                     ext = ".png";  // (one frame: a still, as the others)
                     format = System.Drawing.Imaging.ImageFormat.Png;
                 }
-                else throw new Exception("請選擇 JPG、PNG 或 GIF 圖片");
+                else throw new Exception(NotAnImage);
                 // a photo taken upright on a phone has EXIF orientation: turned upright here (the IME does not read
                 // it), and saved again without it, so the page and the IME show the same
                 if (Array.IndexOf(img.PropertyIdList, 0x0112) >= 0) {
@@ -951,22 +1058,363 @@ public class Backend {
                         case 8: img.RotateFlip(RotateFlipType.Rotate270FlipNone); break;
                     }
                 }
-                int longSide = Math.Max(img.Width, img.Height);
-                int w = Math.Max(1, longSide > 1200 ? img.Width * 1200 / longSide : img.Width);
-                int h = Math.Max(1, longSide > 1200 ? img.Height * 1200 / longSide : img.Height);
-                using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
-                    using (var g = Graphics.FromImage(bmp)) {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g.DrawImage(img, 0, 0, w, h);
-                    }
-                    using (var outMs = new MemoryStream()) {
-                        bmp.Save(outMs, format);
-                        bytes = outMs.ToArray();
-                    }
-                }
+                return StoreStill(slot, img, ext, format);
+            }
+        }
+    }
+
+    // a still photo saved as <slot><ext>, the long side 1200 at most
+    string StoreStill(string slot, Image img, string ext, System.Drawing.Imaging.ImageFormat format) {
+        int longSide = Math.Max(img.Width, img.Height);
+        int w = Math.Max(1, longSide > 1200 ? img.Width * 1200 / longSide : img.Width);
+        int h = Math.Max(1, longSide > 1200 ? img.Height * 1200 / longSide : img.Height);
+        byte[] bytes;
+        using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.DrawImage(img, 0, 0, w, h);
+            }
+            using (var outMs = new MemoryStream()) {
+                bmp.Save(outMs, format);
+                bytes = outMs.ToArray();
             }
         }
         return StoreImage(slot, ext, bytes);
+    }
+
+    // ---- 動圖 (#118): WebP, and animations shrunk into an APNG ----------------------------------------------------
+
+    // an animation read frame by frame: each frame the whole picture composited (a bitmap the reader disposes) with its
+    // delay in ms; Loops: how many times it plays, 0 for ever (an APNG's num_plays)
+    sealed class Anim {
+        public int W, H, Count, Loops;
+        public IEnumerable<KeyValuePair<Bitmap, int>> Frames;
+    }
+
+    static bool IsWebp(byte[] b) {
+        return b.Length >= 12 && Encoding.ASCII.GetString(b, 0, 4) == "RIFF" && Encoding.ASCII.GetString(b, 8, 4) == "WEBP";
+    }
+
+    // an animation copied as it is within the limits (#56: GDI+ cannot write one, re-encoding would stop it), else
+    // shrunk and written as an APNG; too many frames, or frames too large together even shrunk, refused
+    string ImportAnimation(string slot, string ext, byte[] bytes, int w, int h, int frames, Func<Anim> read) {
+        int[] fit = Fitted(w, h);
+        CheckAnimation(fit[0], fit[1], frames);
+        if (fit[0] == w && fit[1] == h && bytes.Length <= MaxAnimFile) return StoreImage(slot, ext, bytes);
+        return StoreAnimation(slot, read());
+    }
+
+    // a WebP by Windows' own codec (WIC, through WPF; measured 2026-12-04, docs/superpowers/items/118: every frame
+    // of an animated one the whole picture composited, /ANMF/FrameDuration its ms, /ANIM/LoopCount its plays): a still
+    // saved as a PNG, an animation as an APNG
+    string ImportWebp(string slot, byte[] bytes) {
+        var stream = new MemoryStream(bytes);
+        System.Windows.Media.Imaging.BitmapDecoder dec;
+        try {
+            dec = System.Windows.Media.Imaging.BitmapDecoder.Create(stream,
+                System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat, System.Windows.Media.Imaging.BitmapCacheOption.None);
+            if (dec.Frames.Count == 0) throw new Exception("no frames");
+        } catch { throw new Exception(WebpUnreadable); }
+        var first = dec.Frames[0];
+        if (dec.Frames.Count == 1)
+            using (Bitmap still = WpfBitmap(first, null)) return StoreStill(slot, still, ".png", System.Drawing.Imaging.ImageFormat.Png);
+        int loops = 0;
+        try {
+            object v = dec.Metadata == null ? null : dec.Metadata.GetQuery("/ANIM/LoopCount");
+            if (v != null) loops = Convert.ToInt32(v);
+        } catch { }  // (none: for ever, as a WebP without it plays)
+        return StoreAnimation(slot, new Anim { W = first.PixelWidth, H = first.PixelHeight, Count = dec.Frames.Count, Loops = loops,
+                                               Frames = WebpFrames(dec) });
+    }
+
+    // (the decoder keeps no frame decoded - BitmapCacheOption.None - and one pixel buffer serves them all: an animation
+    // of 40 frames 4000 x 1000 held 722 MB with OnDemand - code-reviewer, findings #468)
+    static IEnumerable<KeyValuePair<Bitmap, int>> WebpFrames(System.Windows.Media.Imaging.BitmapDecoder dec) {
+        var buffer = new byte[1][];
+        foreach (var f in dec.Frames) {
+            int ms = 100;
+            try {
+                var meta = f.Metadata as System.Windows.Media.Imaging.BitmapMetadata;
+                object v = meta == null ? null : meta.GetQuery("/ANMF/FrameDuration");
+                if (v != null) ms = Convert.ToInt32(v);
+            } catch { }
+            yield return new KeyValuePair<Bitmap, int>(WpfBitmap(f, buffer), ms);
+        }
+    }
+
+    // a WPF frame as a GDI+ bitmap: both BGRA with straight alpha (Bgra32, Format32bppArgb); buffer: a pixel buffer to
+    // use again (its one element, made or grown here), null for one of its own
+    static Bitmap WpfBitmap(System.Windows.Media.Imaging.BitmapSource src, byte[][] buffer) {
+        var conv = new System.Windows.Media.Imaging.FormatConvertedBitmap(src, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+        int w = conv.PixelWidth, h = conv.PixelHeight;
+        long size = (long)w * h * 4;
+        byte[] px = buffer != null && buffer[0] != null && buffer[0].LongLength >= size ? buffer[0] : new byte[size];
+        if (buffer != null) buffer[0] = px;
+        conv.CopyPixels(px, w * 4, 0);
+        var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var data = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly,
+                                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try {
+            for (int r = 0; r < h; ++r) Marshal.Copy(px, r * w * 4, data.Scan0 + r * data.Stride, w * 4);
+        } finally { bmp.UnlockBits(data); }
+        return bmp;
+    }
+
+    // an animated GIF's frames by GDI+ (measured 2026-12-04, docs/superpowers/items/118: SelectActiveFrame gives each
+    // frame composited whole); delays (0x5100) in 1/100 s; its plays from its loop block (GifPlays)
+    static Anim GifAnim(Image img, byte[] bytes) {
+        int n = img.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time);
+        byte[] delays = Array.IndexOf(img.PropertyIdList, 0x5100) >= 0 ? img.GetPropertyItem(0x5100).Value : null;
+        return new Anim { W = img.Width, H = img.Height, Count = n, Loops = GifPlays(bytes), Frames = GifFrames(img, n, delays) };
+    }
+
+    // how many times a GIF plays, as cpp/common/anim_image.cpp plays it: by its loop block (an application extension
+    // NETSCAPE2.0 or ANIMEXTS1.0, sub-block 1: the count) before its first image, as WIC's /appext reads it - none once,
+    // 0 for ever, n n + 1 times. Read from the file: GDI+'s 0x5101 says 1 for no block and for a count of 1 alike
+    // (code-reviewer, findings #465); a block after the first image counts nothing, as for the IME (its re-check)
+    static int GifPlays(byte[] b) {
+        if (b.Length < 13) return 1;
+        long pos = 13 + ((b[10] & 0x80) != 0 ? 3L << ((b[10] & 7) + 1) : 0);  // (past the header and its colour table)
+        while (pos + 2 < b.Length && b[pos] == 0x21) {
+            if (b[pos + 1] == 0xFF) {
+                // (the first application extension decides, as WIC's /appext holds the first one only - an XMP block
+                // first and NETSCAPE after it plays once; its sub-block taken as the IME takes /appext/data: any
+                // length above 0, id 1 - code-reviewer, findings #471)
+                if (pos + 18 > b.Length || b[pos + 2] != 0x0B) return 1;
+                string id = Encoding.ASCII.GetString(b, (int)pos + 3, 11);
+                if ((id == "NETSCAPE2.0" || id == "ANIMEXTS1.0") && b[pos + 14] > 0 && b[pos + 15] == 1) {
+                    int count = b[pos + 16] | (b[pos + 17] << 8);
+                    return count == 0 ? 0 : count + 1;
+                }
+                return 1;
+            }
+            pos += 2;  // (the extension's sub-blocks, to the empty one)
+            while (pos < b.Length && b[pos] != 0) pos += b[pos] + 1;
+            pos += 1;
+        }
+        return 1;  // (an image descriptor, 0x2C, or the end: no loop block before the first image)
+    }
+
+    static IEnumerable<KeyValuePair<Bitmap, int>> GifFrames(Image img, int n, byte[] delays) {
+        for (int i = 0; i < n; ++i) {
+            img.SelectActiveFrame(System.Drawing.Imaging.FrameDimension.Time, i);
+            int ms = delays != null && delays.Length >= 4 * (i + 1) ? BitConverter.ToInt32(delays, 4 * i) * 10 : 100;
+            yield return new KeyValuePair<Bitmap, int>(new Bitmap(img), ms);
+        }
+    }
+
+    // an APNG's frames, each the whole picture composited (cpp/common/anim_image.cpp load_apng's way: every frame's
+    // data made a PNG of its own for the decoder, put on the canvas by its blend op, the canvas disposed by its dispose op)
+    sealed class ApngFrame {
+        public int W, H, X, Y, Ms, Dispose, Blend;
+        public List<byte> Z = new List<byte>();
+    }
+
+    static Anim ApngAnim(byte[] b) {
+        byte[] ihdr = null;
+        var shared = new List<byte>();  // (PLTE and tRNS, as chunks, for every frame's PNG)
+        var frames = new List<ApngFrame>();
+        bool actl = false, seenIdat = false;
+        uint plays = 0;
+        for (long pos = 8; pos + 12 <= b.Length;) {
+            uint n = BeU32(b, pos);
+            if (n > b.Length - pos - 12) break;
+            string type = Encoding.ASCII.GetString(b, (int)pos + 4, 4);
+            int d = (int)pos + 8;
+            if (type == "IHDR" && n == 13) ihdr = Slice(b, d, 13);
+            else if (type == "acTL" && n == 8 && !seenIdat) { actl = true; plays = BeU32(b, d + 4); }
+            else if ((type == "PLTE" || type == "tRNS") && !seenIdat) shared.AddRange(Slice(b, pos, n + 12));
+            else if (type == "fcTL" && n == 26) {
+                int num = (b[d + 20] << 8) | b[d + 21], den = (b[d + 22] << 8) | b[d + 23];
+                frames.Add(new ApngFrame { W = (int)BeU32(b, d + 4), H = (int)BeU32(b, d + 8), X = (int)BeU32(b, d + 12),
+                                           Y = (int)BeU32(b, d + 16), Ms = num * 1000 / (den == 0 ? 100 : den),
+                                           Dispose = b[d + 24], Blend = b[d + 25] });
+            } else if (type == "IDAT") {
+                seenIdat = true;
+                if (frames.Count == 1) frames[0].Z.AddRange(Slice(b, d, n));
+            } else if (type == "fdAT" && n >= 4 && frames.Count > 0) frames[frames.Count - 1].Z.AddRange(Slice(b, d + 4, n - 4));
+            else if (type == "IEND") break;
+            pos += 12 + n;
+        }
+        if (!actl || ihdr == null || frames.Count < 2) throw new Exception(NotAnImage);
+        int cw = (int)BeU32(ihdr, 0), ch = (int)BeU32(ihdr, 4);
+        foreach (var f in frames)
+            if (f.Z.Count == 0 || f.W <= 0 || f.H <= 0 || f.X < 0 || f.Y < 0 || f.X + f.W > cw || f.Y + f.H > ch) throw new Exception(NotAnImage);
+        return new Anim { W = cw, H = ch, Count = frames.Count, Loops = (int)Math.Min(plays, 100000), Frames = ApngFrames(cw, ch, ihdr, shared, frames) };
+    }
+
+    static IEnumerable<KeyValuePair<Bitmap, int>> ApngFrames(int cw, int ch, byte[] ihdr, List<byte> shared, List<ApngFrame> frames) {
+        var canvas = new Bitmap(cw, ch, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        // (a dispose-op-2 frame's copy of the canvas before it, out here: a reader that stops early - refused, too big,
+        // PngOf throwing - has it disposed by the finally too, findings #510)
+        Bitmap saved = null;
+        try {
+            for (int i = 0; i < frames.Count; ++i) {
+                ApngFrame f = frames[i];
+                var png = new MemoryStream();
+                png.Write(PngSig, 0, 8);
+                byte[] head = (byte[])ihdr.Clone();
+                Array.Copy(Be32((uint)f.W), 0, head, 0, 4);
+                Array.Copy(Be32((uint)f.H), 0, head, 4, 4);
+                PngChunk(png, "IHDR", head);
+                png.Write(shared.ToArray(), 0, shared.Count);
+                PngChunk(png, "IDAT", f.Z.ToArray());
+                PngChunk(png, "IEND", new byte[0]);
+                int dispose = f.Dispose == 2 && i == 0 ? 1 : f.Dispose;  // (the first frame's "previous" is "background")
+                saved = dispose == 2 ? canvas.Clone(new Rectangle(0, 0, cw, ch), canvas.PixelFormat) : null;
+                using (var part = Image.FromStream(new MemoryStream(png.ToArray())))
+                using (var g = Graphics.FromImage(canvas)) {
+                    g.CompositingMode = f.Blend == 1 ? System.Drawing.Drawing2D.CompositingMode.SourceOver
+                                                     : System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                    g.DrawImage(part, new Rectangle(f.X, f.Y, f.W, f.H), 0, 0, f.W, f.H, GraphicsUnit.Pixel);
+                }
+                yield return new KeyValuePair<Bitmap, int>(canvas.Clone(new Rectangle(0, 0, cw, ch), canvas.PixelFormat), f.Ms);
+                if (dispose == 1) {
+                    using (var g = Graphics.FromImage(canvas)) {
+                        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                        using (var clear = new SolidBrush(Color.Transparent)) g.FillRectangle(clear, f.X, f.Y, f.W, f.H);
+                    }
+                } else if (dispose == 2) {
+                    canvas.Dispose();
+                    canvas = saved;
+                    saved = null;
+                }
+            }
+        } finally {
+            canvas.Dispose();
+            if (saved != null) saved.Dispose();
+        }
+    }
+
+    // an animation shrunk to the long side MaxAnimSide when longer, written as an APNG <slot>.png: every frame the
+    // whole picture (fcTL at 0, 0, dispose none, blend source), its delays and loop count as they were
+    string StoreAnimation(string slot, Anim a) {
+        int[] fit = Fitted(a.W, a.H);
+        CheckAnimation(fit[0], fit[1], a.Count);
+        var pngs = new List<byte[]>();
+        var delays = new List<int>();
+        foreach (var f in a.Frames) {
+            using (Bitmap frame = f.Key) pngs.Add(PngOf(frame, fit[0], fit[1]));
+            delays.Add(f.Value);
+        }
+        byte[] apng = WriteApng(fit[0], fit[1], pngs, delays, a.Loops);
+        if (apng.Length > MaxAnimFile) throw new Exception(AnimTooBig);
+        return StoreImage(slot, ".png", apng);
+    }
+
+    // a frame as an RGBA PNG of w x h: the same pixels at its own size, else scaled as stills are (no see-through rim)
+    static byte[] PngOf(Bitmap src, int w, int h) {
+        using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                if (w == src.Width && h == src.Height) {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    g.DrawImage(src, new Rectangle(0, 0, w, h), 0, 0, w, h, GraphicsUnit.Pixel);
+                } else {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    using (var attrs = new System.Drawing.Imaging.ImageAttributes()) {
+                        attrs.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+                        g.DrawImage(src, new Rectangle(0, 0, w, h), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, attrs);
+                    }
+                }
+            }
+            using (var ms = new MemoryStream()) {
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                return ms.ToArray();
+            }
+        }
+    }
+
+    // an APNG of the frames (PNGs of w x h from PngOf: the same IHDR, their IDATs the frame's data): acTL, then for each
+    // an fcTL and its data - IDAT for the first, fdAT after; a delay past 65535 ms in 1/100 s
+    static byte[] WriteApng(int w, int h, List<byte[]> pngs, List<int> delays, int loops) {
+        var o = new MemoryStream();
+        o.Write(PngSig, 0, 8);
+        byte[] ihdr = null;
+        uint seq = 0;
+        for (int i = 0; i < pngs.Count; ++i) {
+            byte[] head;
+            List<byte[]> idats;
+            PngParts(pngs[i], out head, out idats);
+            if (ihdr == null) {
+                ihdr = head;
+                PngChunk(o, "IHDR", ihdr);
+                PngChunk(o, "acTL", Cat(Be32((uint)pngs.Count), Be32((uint)Math.Max(0, loops))));
+            } else if (!head.SequenceEqual(ihdr)) throw new Exception("APNG frames of different kinds");
+            int ms = Math.Max(0, delays[i]);
+            int num = ms <= 65535 ? ms : Math.Min(65535, ms / 10), den = ms <= 65535 ? 1000 : 100;
+            var fc = new List<byte>();
+            fc.AddRange(Be32(seq++)); fc.AddRange(Be32((uint)w)); fc.AddRange(Be32((uint)h)); fc.AddRange(Be32(0)); fc.AddRange(Be32(0));
+            fc.AddRange(new[] { (byte)(num >> 8), (byte)num, (byte)(den >> 8), (byte)den, (byte)0, (byte)0 });
+            PngChunk(o, "fcTL", fc.ToArray());
+            foreach (byte[] d in idats) {
+                if (i == 0) PngChunk(o, "IDAT", d);
+                else PngChunk(o, "fdAT", Cat(Be32(seq++), d));
+            }
+        }
+        PngChunk(o, "IEND", new byte[0]);
+        return o.ToArray();
+    }
+
+    // a PNG's IHDR data and each IDAT's data
+    static void PngParts(byte[] png, out byte[] ihdr, out List<byte[]> idats) {
+        ihdr = null;
+        idats = new List<byte[]>();
+        for (long pos = 8; pos + 12 <= png.Length;) {
+            uint n = BeU32(png, pos);
+            string type = Encoding.ASCII.GetString(png, (int)pos + 4, 4);
+            if (type == "IHDR") ihdr = Slice(png, pos + 8, n);
+            else if (type == "IDAT") idats.Add(Slice(png, pos + 8, n));
+            pos += 12 + n;
+        }
+        if (ihdr == null || idats.Count == 0) throw new Exception("not a PNG");
+    }
+
+    static readonly byte[] PngSig = { 0x89, (byte)'P', (byte)'N', (byte)'G', 13, 10, 26, 10 };
+
+    static uint BeU32(byte[] b, long i) {
+        return ((uint)b[i] << 24) | ((uint)b[i + 1] << 16) | ((uint)b[i + 2] << 8) | b[i + 3];
+    }
+
+    static byte[] Be32(uint v) { return new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; }
+
+    // n bytes of b from at, and two arrays one after the other: copied, not through LINQ (Skip walks from the start on
+    // .NET Framework - a 25.8 MB APNG took 57 s to shrink: code-reviewer, findings #466)
+    static byte[] Slice(byte[] b, long at, long n) {
+        var o = new byte[n];
+        Array.Copy(b, at, o, 0, n);
+        return o;
+    }
+
+    static byte[] Cat(byte[] a, byte[] b) {
+        var o = new byte[a.Length + b.Length];
+        Buffer.BlockCopy(a, 0, o, 0, a.Length);
+        Buffer.BlockCopy(b, 0, o, a.Length, b.Length);
+        return o;
+    }
+
+    static void PngChunk(Stream o, string type, byte[] data) {
+        byte[] body = Cat(Encoding.ASCII.GetBytes(type), data);
+        o.Write(Be32((uint)data.Length), 0, 4);
+        o.Write(body, 0, body.Length);
+        o.Write(Be32(PngCrc(body)), 0, 4);
+    }
+
+    static uint[] crcTable;
+    static uint PngCrc(byte[] data) {
+        if (crcTable == null) {
+            var t = new uint[256];
+            for (uint n = 0; n < 256; ++n) {
+                uint c = n;
+                for (int k = 0; k < 8; ++k) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                t[n] = c;
+            }
+            crcTable = t;
+        }
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte x in data) crc = crcTable[(crc ^ x) & 0xFF] ^ (crc >> 8);
+        return crc ^ 0xFFFFFFFFu;
     }
 
     // the photo written as <slot><ext>, the slot's files of the other kinds removed
@@ -1085,25 +1533,37 @@ public class Backend {
         }
         var outList = new List<object>();
         foreach (object w in (a["words"] as object[]) ?? new object[0]) {
-            // each run of Chinese characters: the run as a word of the lexicon, else one character at a time;
-            // English letters, digits and spaces have no 注音 (PQC功能: ㄍㄨㄥ ㄋㄥˊ, #13)
+            // the whole word (#104, the user 2026-11-29): each run of Chinese characters as 注音 - the run as a word of the
+            // lexicon, else one character at a time - and English letters, digits, spaces and 注音文 as they are
+            // (AMI新功能: AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, 好ㄉ: ㄏㄠˇㄉ); a character with no 注音: ""
             string word = "" + w;
-            var syl = new List<string>();
+            var sb = new StringBuilder();
+            bool ok = true;
             int i = 0;
-            while (syl != null && i < word.Length) {
-                if (!IsHan(word[i])) { i++; continue; }
+            while (ok && i < word.Length) {
+                if (!IsHan(word[i])) {
+                    // (a first-tone syllable - no tone mark - then 注音文: a space between, the user 2026-11-29 - 他ㄚ: ㄊㄚ ㄚ -
+                    // or it reads as the 注音 of the characters alone; 好ㄉ stays ㄏㄠˇㄉ: findings #348)
+                    char last = sb.Length > 0 ? sb[sb.Length - 1] : ' ';
+                    if (word[i] >= '\u3105' && word[i] <= '\u3129' && i > 0 && IsHan(word[i - 1]) &&
+                        "\u02CA\u02C7\u02CB\u02D9".IndexOf(last) < 0)
+                        sb.Append(' ');
+                    sb.Append(word[i]); i++; continue;
+                }
                 int j = i;
                 while (j < word.Length && IsHan(word[j])) j++;
                 string run = word.Substring(i, j - i), r;
+                var syl = new List<string>();
                 if (readings.TryGetValue(run, out r)) syl.Add(r.Replace("-", " "));
                 else
                     foreach (char ch in run) {
-                        if (!readings.TryGetValue(ch.ToString(), out r)) { syl = null; break; }
+                        if (!readings.TryGetValue(ch.ToString(), out r)) { ok = false; break; }
                         syl.Add(r);
                     }
+                sb.Append(string.Join(" ", syl));
                 i = j;
             }
-            outList.Add(syl == null ? "" : string.Join(" ", syl));
+            outList.Add(ok ? sb.ToString() : "");
         }
         return outList;
     }
@@ -1309,8 +1769,10 @@ public class Backend {
                     if (Sub(simp, "replacements") != null) nested(Sub(simp, "replacements"), key, value);
                     if (Sub(simp, "replacements_used") != null) nested(Sub(simp, "replacements_used"), key, value);
                     break;
-                case "punct": case "ja_pick": case "ja_phrase": {  // (標點記憶 #83; 日文 #36 plan 7: each its own file)
-                    var part = Sub(memory, kind == "punct" ? "punct" : kind == "ja_pick" ? "ja_picks" : "ja_phrases");
+                case "punct": case "ja_pick": case "ja_phrase": case "zh_fragment": case "context": {  // (標點記憶 #83;
+                    // 日文 #36 plan 7; #80's fragments; #98's spellings with their neighbours: each its own file)
+                    var part = Sub(memory, kind == "punct" ? "punct" : kind == "ja_pick" ? "ja_picks" :
+                                           kind == "ja_phrase" ? "ja_phrases" : kind == "context" ? "context" : "zh_fragments");
                     if (Sub(part, "picks") != null) nested(Sub(part, "picks"), key, value);
                     if (Sub(part, "used") != null) nested(Sub(part, "used"), key, value);
                     break;
@@ -1359,6 +1821,20 @@ public class Backend {
         if (jaPicks != null) {
             if (memory == null) memory = new Dictionary<string, object>();
             memory["ja_picks"] = jaPicks;
+        }
+        // #80's fragments (zh_fragments.json, a file of its own) too
+        Dictionary<string, object> zhFragments = null;
+        try { zhFragments = json.DeserializeObject(File.ReadAllText(Path.Combine(dataDir, "zh_fragments.json"), Encoding.UTF8)) as Dictionary<string, object>; } catch { }
+        if (zhFragments != null) {
+            if (memory == null) memory = new Dictionary<string, object>();
+            memory["zh_fragments"] = zhFragments;
+        }
+        // #98's spellings with their neighbours (context.json, a file of its own) too
+        Dictionary<string, object> contexts = null;
+        try { contexts = json.DeserializeObject(File.ReadAllText(Path.Combine(dataDir, "context.json"), Encoding.UTF8)) as Dictionary<string, object>; } catch { }
+        if (contexts != null) {
+            if (memory == null) memory = new Dictionary<string, object>();
+            memory["context"] = contexts;
         }
         // 簡體輸出's own memory (user_simplified.json, #32) too; the IME merges it on restore (import_memory)
         Dictionary<string, object> simplified = null;

@@ -100,6 +100,44 @@ inline void dot4_avx2(const int8_t* w, size_t stride, const int16_t* x, int n, i
     for (; j < n; ++j)
         for (size_t r = 0; r < 4; ++r) out[r] += static_cast<int32_t>(w[r * stride + j]) * static_cast<int32_t>(x[j]);
 }
+
+// four rows by two vectors: each piece of the rows widened to 16 bits once for both (#114: dot4_avx2 for each vector
+// widened the same rows again, the widening the slowest step); for each vector, every lane the very same sums in the
+// same order as dot4_avx2's
+inline void dot4x2_avx2(const int8_t* w, size_t stride, const int16_t* x0, const int16_t* x1, int n, int32_t* out0,
+                        int32_t* out1) {
+    __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+    int j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0 + j));
+        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1 + j));
+        auto row = [&](size_t r) {
+            return _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + r * stride + j)));
+        };
+        const __m256i r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(r0, y0));
+        b0 = _mm256_add_epi32(b0, _mm256_madd_epi16(r0, y1));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(r1, y0));
+        b1 = _mm256_add_epi32(b1, _mm256_madd_epi16(r1, y1));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(r2, y0));
+        b2 = _mm256_add_epi32(b2, _mm256_madd_epi16(r2, y1));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(r3, y0));
+        b3 = _mm256_add_epi32(b3, _mm256_madd_epi16(r3, y1));
+    }
+    out0[0] = hsum(a0);
+    out0[1] = hsum(a1);
+    out0[2] = hsum(a2);
+    out0[3] = hsum(a3);
+    out1[0] = hsum(b0);
+    out1[1] = hsum(b1);
+    out1[2] = hsum(b2);
+    out1[3] = hsum(b3);
+    for (; j < n; ++j)
+        for (size_t r = 0; r < 4; ++r) {
+            out0[r] += static_cast<int32_t>(w[r * stride + j]) * static_cast<int32_t>(x0[j]);
+            out1[r] += static_cast<int32_t>(w[r * stride + j]) * static_cast<int32_t>(x1[j]);
+        }
+}
 #endif
 
 // the vector path: AVX2 there and not turned off (DUALITYIME_LM_SCALAR=1)
@@ -161,7 +199,16 @@ inline std::vector<int64_t> unit_scores(bool avx2, const std::vector<int8_t>& em
         if (avx2)
             for (; c + 4 <= V_; c += 4) {  // (four rows, then every state: the rows stay in the cache)
                 const int8_t* w = emb_q.data() + c * E_;
-                for (size_t f = 0; f < fast.size(); ++f) {
+                size_t f = 0;
+                for (; f + 2 <= fast.size(); f += 2) {  // (two states at a time: the rows widened once for both, #114)
+                    int32_t acc0[4], acc1[4];
+                    dot4x2_avx2(w, E_, p16[f].data(), p16[f + 1].data(), E, acc0, acc1);
+                    for (size_t i = 0; i < 4; ++i) {
+                        lg[fast[f] * V_ + c + i] = requant(acc0[i], emb_m[c + i]) + bias[c + i];
+                        lg[fast[f + 1] * V_ + c + i] = requant(acc1[i], emb_m[c + i]) + bias[c + i];
+                    }
+                }
+                for (; f < fast.size(); ++f) {
                     int32_t acc[4];
                     dot4_avx2(w, E_, p16[f].data(), E, acc);
                     for (size_t i = 0; i < 4; ++i) lg[fast[f] * V_ + c + i] = requant(acc[i], emb_m[c + i]) + bias[c + i];

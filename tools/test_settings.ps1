@@ -17,7 +17,8 @@ if ($Source) {
     $src = @("Settings.cs", "Migrate.cs", "Updater.cs") | ForEach-Object { Join-Path $root "installer\src\$_" } | Where-Object { Test-Path $_ }
     & $csc /nologo /codepage:65001 /target:winexe /platform:x64 "/out:$bin\settings.exe" `
         "/reference:$wv\Microsoft.Web.WebView2.Core.dll" "/reference:$wv\Microsoft.Web.WebView2.WinForms.dll" `
-        "/reference:$fw\System.Web.Extensions.dll" "/reference:System.Windows.Forms.dll" "/reference:System.Drawing.dll" @($src)
+        "/reference:$fw\System.Web.Extensions.dll" "/reference:System.Windows.Forms.dll" "/reference:System.Drawing.dll" `
+        "/reference:$fw\WPF\PresentationCore.dll" "/reference:$fw\WPF\WindowsBase.dll" "/reference:$fw\System.Xaml.dll" @($src)
     if ($LASTEXITCODE -ne 0) { Write-Host "settings.exe build failed"; exit 1 }
     foreach ($dll in @("Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll")) {
         Copy-Item (Join-Path $wv $dll) $bin -Force

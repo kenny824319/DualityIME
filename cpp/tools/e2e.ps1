@@ -18,7 +18,10 @@
 # -Symbols symbols_custom.json: the test engine's symbols.json (符號鍵盤自訂, #69; else the built-in pages)
 # -JaWords ja_user_words.json: the test engine's ja_dictionary.json (日文自訂詞彙, #36 plan 7; else none)
 param($Script = "$PSScriptRoot\tsf_test.txt", $Mode = "", $SaveTo = "", $Config = "", $User = "", $Dictionary = "", $QuickFill = "",
-      $Images = "", $Symbols = "", $JaWords = "", [switch]$Game)
+      $Images = "", $Symbols = "", $JaWords = "", [switch]$Game, [double]$SlowStart = 0)
+# -SlowStart F: a slow computer just starting the engine (#92) - the test engine held to one processor at 1/F of it (a job
+#   object's hard cap, for the whole run) and the keys sent 0.1 s after it starts, while it still loads its dictionary
+#   and model: the first key waits on the load (0.8-2 s at F = 4, docs/superpowers/items/92)
 # -Game: the test window counts as a game for the run (遊戲中 Shift 交給遊戲, #31): the test program is put in Windows'
 #   list of games (HKCU\System\GameConfigStore\Children\DualityIME-e2e) and taken out of it again afterwards
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -91,10 +94,49 @@ function Press-CapsLock { [SzE2e.Keys]::keybd_event(0x14, 0x3A, 0, [IntPtr]::Zer
 $caps = [Console]::CapsLock
 if ($caps) { Press-CapsLock }
 try {
+    $jobReady = $false
+    if ($SlowStart -gt 0) {
+        # (the C# compile and the job object made before the engine starts: done after it, the engine loaded uncapped
+        # meanwhile and could finish before the cap - /code-review high findings #307)
+        Add-Type -Namespace SzE2e -Name Slow -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr CreateJobObjectW(IntPtr a, IntPtr n);
+[DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(IntPtr j, int c, ref ulong info, int size);
+[DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+'@
+        # JOBOBJECT_CPU_RATE_CONTROL_INFORMATION: ControlFlags ENABLE | HARD_CAP (low DWORD), CpuRate in 1/100 % of
+        # every processor (high DWORD)
+        $rate = [uint64][Math]::Max(1, [Math]::Floor(10000 / $SlowStart / [Environment]::ProcessorCount))
+        $info = [uint64](1 -bor 4) -bor ($rate -shl 32)
+        try {
+            $job = [SzE2e.Slow]::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+            $jobReady = $job -ne [IntPtr]::Zero -and [SzE2e.Slow]::SetInformationJobObject($job, 15, [ref]$info, 8)
+        } catch { $jobReady = $false }
+        if (-not $jobReady) { "STOPPED: could not make the job object that slows the test engine down"; exit 1 }
+    }
     # (--keep-elevated: it stays this elevated process's child, for the elevated test window and $ours)
     for ($try = 1; $try -le 3; $try++) {
         $ours = Start-Process $engine -ArgumentList "--user-dir", "`"$dir`"", "--data-dir", "`"$(Join-Path $root 'data')`"", "--keep-elevated" -PassThru
-        Start-Sleep -Milliseconds 1200
+        if ($SlowStart -gt 0) {
+            $slowed = $false
+            try {
+                $ours.ProcessorAffinity = [IntPtr]1
+                $slowed = [SzE2e.Slow]::AssignProcessToJobObject($job, $ours.Handle)
+            } catch { $slowed = $false }
+            # (it left at once - another engine has the pipe: the retry below; still running and not slowed: stop -
+            # code-reviewer findings #294)
+            if (-not $slowed -and -not $ours.HasExited) { "STOPPED: could not slow the test engine down"; exit 1 }
+            Start-Sleep -Milliseconds 100
+            # (another engine up now may hold the pipe, and ours, slowed, takes long to find out and leave: the other one
+            # is looked for instead, and the start tried again - /code-review high findings #309)
+            $rivals = @(Get-Process DualityIMEEngine -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $ours.Id })
+            if ($rivals.Count) {
+                Stop-Process -Id $ours.Id -Force -ErrorAction SilentlyContinue
+                Stop-OtherEngines
+                continue
+            }
+        } else {
+            Start-Sleep -Milliseconds 1200
+        }
         if (-not $ours.HasExited) { break }
         Stop-OtherEngines  # (one came up in between and took the pipe: once more)
     }

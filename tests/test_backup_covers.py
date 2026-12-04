@@ -19,6 +19,8 @@ EXPORTED = {
     "punct.json": "punct.json",                # 標點記憶 (#83, memory["punct"])
     "ja_phrases.json": "ja_phrases.json",      # 日文's phrases sent (#36 plan 6, memory["ja_phrases"])
     "ja_picks.json": "ja_picks.json",          # 日文選字學習 (#36 plan 7, memory["ja_picks"])
+    "zh_fragments.json": "zh_fragments.json",  # 中文補字提示記住的搭配 (#80, memory["zh_fragments"])
+    "context.json": "context.json",            # 連同左右鄰字記的選字 (#98, memory["context"])
     "ja_dictionary.json": "ReadJaWords",        # 日文自訂詞彙 (#36 plan 7, dictionary["ja_words"])
     "dictionary.json": "ReadDictionary",       # 自訂詞彙、映射詞彙 (dictionary)
     "config.json": "ReadConfig",               # 設定, 自訂外觀 in it (config; the photos: appearance_images)
@@ -34,6 +36,8 @@ RESTORED = {
     "punct.json": "import-memory.json",
     "ja_phrases.json": "import-memory.json",
     "ja_picks.json": "import-memory.json",
+    "zh_fragments.json": "import-memory.json",
+    "context.json": "import-memory.json",
     "ja_dictionary.json": "BackupJaWords",
     "dictionary.json": "BackupDictionary",
     "config.json": "WriteConfig",

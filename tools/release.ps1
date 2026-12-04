@@ -128,13 +128,14 @@ function Get-ReleaseArguments {
     return $a
 }
 
-# The tag the release notes start from. develop: the nearest tag (the previous pre-release). main: the
-# latest stable release, because develop's pre-release tags are merged in too and the nearest one would
-# leave out everything since the last stable; the nearest tag when there is no stable release yet.
-function Get-NotesBase {
-    param([string]$Channel, [string]$Nearest, [string]$LatestStable)
-    if ($Channel -eq "main" -and $LatestStable) { return $LatestStable }
-    return $Nearest
+# The tags the notes' draft counts from (git describe --match, prepare): develop the release before, main the last
+# vX.Y.0 - main's releases are X.Y.0, develop's X.Y.Z above, and develop's tags are merged into main too, so the nearest
+# one would leave out everything since the last stable. None matching (no release yet): the draft has no items
+# (#93; it replaced Get-NotesBase and gh's latest Release, findings #302)
+function Get-DraftTagMatch {
+    param([string]$Channel)
+    if ($Channel -eq "main") { return "v*.*.0" }
+    return "v*"
 }
 
 # Messages: whole commit messages, newest first. Each item line ( * / + ) is a line of its own (git's
@@ -167,6 +168,58 @@ function Get-ReleaseNotes {
     }
     if ($lines.Count -eq 0) { return "兩儀輸入法 $Version" }
     return ($lines -join "`n")
+}
+
+# #93 (the user 2026-11-27, 11-28): the notes are written for users, grouped, and the user says yes before publish.
+# prepare writes this draft (out\release-notes-X.Y.Z.md): the items users notice (Get-ReleaseNotes' choice), oldest
+# first, grouped by how they start - "+ " 新功能 (its 新增 left out), "* 問題修正。" 問題修正, other "* " 改進 - each
+# without its marker. Claude rewrites it into docs/superpowers/release-notes/X.Y.Z.md and asks the user.
+function Get-NotesDraft {
+    param([string]$Version, [string[]]$Messages)
+    $lines = @()
+    for ($i = $Messages.Count - 1; $i -ge 0; $i--) {  # (the messages oldest first, each one's items in their order)
+        $lines += @((Get-ReleaseNotes -Version $Version -Messages @($Messages[$i])) -split "`n" |
+                    Where-Object { $_.Trim() -and $_ -ne "兩儀輸入法 $Version" })
+    }
+    $new = @(); $better = @(); $fixed = @()
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ($t -match '^\+ (新增)?(.+)$') { $new += $Matches[2].Trim() }
+        elseif ($t -match '^\* 問題修正。(.+)$') { $fixed += $Matches[1] }
+        elseif ($t -match '^\* (.+)$') { $better += $Matches[1] }
+        else { $better += $t }
+    }
+    $out = @("## $Version 重點")  # (the shape of docs/superpowers/release-notes/3.3.1.md, the notes the user said yes to)
+    if ($new.Count) { $out += @("", "### 新功能") + @($new | ForEach-Object { "- $_" }) }
+    if ($better.Count) { $out += @("", "### 改進") + @($better | ForEach-Object { "- $_" }) }
+    if ($fixed.Count) { $out += @("", "### 問題修正") + @($fixed | ForEach-Object { "- $_" }) }
+    return ($out -join "`n")
+}
+
+# The hash the user's yes is recorded with (.claude/hooks/release_notes_approval.py computes the same): SHA-256 of the
+# text, CRLF as LF, in UTF-8; the first 12 hex digits.
+function Get-NotesHash {
+    param([string]$Text)
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($Text -replace "`r`n", "`n"))
+    $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+    return (-join ($digest[0..5] | ForEach-Object { $_.ToString("x2") }))
+}
+
+# publish's check: the final notes are there and the user said yes to exactly them (.git/dualityime-release-notes-
+# approvals.json, {version: {sha, ...}}, written by the user's hook when they answer 可以發布). "" when so.
+function Get-NotesApprovalProblem {
+    param([string]$ApprovalsText, [string]$Version, [string]$NotesText, [string]$NotesPath)
+    if (-not $NotesText -or -not $NotesText.Trim()) {
+        return "$NotesPath is missing: write the notes for users from the draft (out\release-notes-$Version.md) and ask the user"
+    }
+    $sha = Get-NotesHash $NotesText
+    $approved = $null
+    if ($ApprovalsText) { try { $approved = ($ApprovalsText | ConvertFrom-Json).$Version } catch { $approved = $null } }
+    if (-not $approved -or -not $approved.sha) {
+        return "the user has not said yes to the notes of ${Version}: ask with AskUserQuestion (question: release notes $Version sha $sha and the text; options 可以發布 / 要改)"
+    }
+    if ($approved.sha -ne $sha) { return "$NotesPath changed after the user said yes (sha $($approved.sha), now $sha): ask again" }
+    return ""
 }
 
 # The program to run: the one found on PATH, else the usual install path if it is there, else ""
@@ -318,12 +371,23 @@ if ($Phase -eq "prepare") {
     }
     # (checked here, before anything is pushed; publish checks it again)
     Invoke-Change "py" @("-3", ".claude\hooks\privacy_audit.py", "installer", "out\DualityIME-$next-setup.exe") "the installer did not pass the privacy audit; $failMsg"
+    # #93: the draft of the notes, since the release before (main: the last vX.Y.0), for Claude to rewrite for users
+    $since = (& git describe --tags --abbrev=0 --match (Get-DraftTagMatch -Channel $Channel) "HEAD~1" 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        $since = ""
+        # (said, so the empty draft is not read as "nothing for users changed": /code-review high findings #310)
+        Write-Host "WARNING: no tag matching $(Get-DraftTagMatch -Channel $Channel) before HEAD (git fetch --tags?): the notes' draft has no items"
+    }
+    $draftMessages = if ($since) { @(((Invoke-Git log "$since..HEAD" --format=%B%x1e) -join "`n") -split [char]0x1e) } else { @() }
+    $draft = Join-Path $root "out\release-notes-$next.md"
+    [IO.File]::WriteAllText($draft, (Get-NotesDraft -Version $next -Messages $draftMessages) + "`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host ""
     Write-Host "Version $next is committed, checked and built. Then, in this order:"
     Write-Host "  install out\DualityIME-$next-setup.exe (the user: administrator rights)"
     Write-Host "  powershell -ExecutionPolicy Bypass -File tools\e2e_all.ps1   (every end-to-end case file; keep off the keyboard)"
+    Write-Host "  the notes: rewrite $draft for users into docs\superpowers\release-notes\$next.md, ask the user (可以發布 / 要改)"
     Write-Host "  git push origin $branch"
-    Write-Host "  -Phase publish (it refuses without the end-to-end record of this commit and this DLL)"
+    Write-Host "  -Phase publish (it refuses without the end-to-end record of this commit and this DLL, or without the user's yes to the notes)"
     exit 0
 }
 
@@ -366,23 +430,22 @@ if ($e2eProblem) {
 # (the installer goes public: nothing personal in it. The audit lives in the private repo: without it, no Release)
 Invoke-Change "py" @("-3", ".claude\hooks\privacy_audit.py", "installer", $installer) "$installer did not pass the privacy audit (see above)"
 
-$nearest = (& git describe --tags --abbrev=0 HEAD)
-if ($LASTEXITCODE -ne 0) { $nearest = "" }
-$latestStable = ""
-if ($Channel -eq "main") {
-    # (gh release view without a tag: the latest non-prerelease Release; none yet: "")
-    $latestStable = (& $gh release view --repo $Repo --json tagName -q .tagName 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not (Test-TagExists "$latestStable")) { $latestStable = "" }
+# #93: the notes the user said yes to (docs/superpowers/release-notes/X.Y.Z.md, the hash their hook recorded), passed
+# through the privacy audit - no more the commit items listed (prepare wrote the draft they were rewritten from)
+$notesFile = Join-Path $root "docs\superpowers\release-notes\$ver.md"
+$notesText = if (Test-Path $notesFile) { [IO.File]::ReadAllText($notesFile) } else { "" }
+$approvalsFile = Join-Path $root ".git\dualityime-release-notes-approvals.json"
+$approvalsText = if (Test-Path $approvalsFile) { [IO.File]::ReadAllText($approvalsFile) } else { "" }
+$notesProblem = Get-NotesApprovalProblem -ApprovalsText $approvalsText -Version $ver -NotesText $notesText -NotesPath $notesFile
+if ($notesProblem) {
+    if ($WhatIf) { Write-Host "[WhatIf] note: $notesProblem (a real run would stop here)" }
+    else { Stop-Release $notesProblem }
 }
-$prev = Get-NotesBase -Channel $Channel -Nearest $nearest -LatestStable $latestStable
-if ($prev) {
-    # (%x1e ends each message: a message has several lines)
-    $messages = @(((Invoke-Git log "$prev..HEAD" --format=%B%x1e) -join "`n") -split [char]0x1e)
-} else { $messages = @() }
-$notes = Get-ReleaseNotes -Version $ver -Messages $messages
-$notesFile = Join-Path $env:TEMP "dualityime-release-notes-$ver.txt"
-[IO.File]::WriteAllText($notesFile, $notes + "`n", (New-Object Text.UTF8Encoding($false)))
-if ($WhatIf) { Write-Host "[WhatIf] release notes ($notesFile):"; Write-Host ($notes -replace '(?m)^', '           ') }
+if ($notesText) {
+    # (the audit's rules for what goes public, not the commit message's one short line per item: findings #305)
+    Invoke-Change "py" @("-3", "tools\notes_audit.py", $notesFile) "the release notes did not pass the privacy audit (see above)"
+    if ($WhatIf) { Write-Host "[WhatIf] release notes ($notesFile):"; Write-Host ($notesText -replace '(?m)^', '           ') }
+}
 
 $ghArgs = Get-ReleaseArguments -Version $ver -Repo $Repo -Sha $head -NotesFile $notesFile -Channel $Channel
 Invoke-Change $gh $ghArgs

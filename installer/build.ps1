@@ -26,7 +26,9 @@ function Build($out, $files, $csArgs) {
 
 $settingsArgs = @("/target:winexe", "/platform:x64", "/reference:$wv\Microsoft.Web.WebView2.Core.dll",
     "/reference:$wv\Microsoft.Web.WebView2.WinForms.dll", "/reference:$fw\System.Web.Extensions.dll",
-    "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll")
+    "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
+    # (WPF's BitmapDecoder: Windows' own WebP codec reads a WebP photo, #118)
+    "/reference:$fw\WPF\PresentationCore.dll", "/reference:$fw\WPF\WindowsBase.dll", "/reference:$fw\System.Xaml.dll")
 # 框選查詢 (started by the IME): UI Automation's COM interface reads the selection (declared in Lookup.cs:
 # System.Windows.Automation crashed in UIAutomationCore), System.Speech reads it aloud
 $lookupArgs = @("/target:winexe", "/reference:$fw\System.Web.Extensions.dll", "/reference:$speech")
@@ -69,6 +71,8 @@ $files = [ordered]@{
 foreach ($dll in $webview) { $files[$dll] = "third_party\webview2\$dll" }
 # the engine's data: only what it reads (not the corpus the bigram is built from)
 foreach ($f in @("lexicon.txt", "names.txt", "bigram.bin", "lm.bin", "english.txt", "english_tech.txt", "after_english.txt", "LICENSE-McBopomofo.txt",
+                  # stand-in readings (#106: tools/build_standins.py, from the MOE dictionary) and its licence
+                  "standin_readings.txt", "LICENSE-MOE-dict.txt",
                   # English completion (#40): its words (tools/build_english_complete.py) and their licence
                   "english_complete.txt", "LICENSE-english-complete.txt",
                   # 日文 (#36): Mozc's dictionary, connection costs, 文節 rules and romaji table (tools/build_ja_dict.py)

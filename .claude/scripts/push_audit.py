@@ -194,7 +194,8 @@ def main() -> int:
     sys.path.insert(0, str(ROOT / ".claude" / "hooks"))
     try:
         import privacy_audit
-        findings += privacy_audit.scan_range(start, "HEAD") + privacy_audit.private_sync_findings()
+        findings += privacy_audit.scan_range(start, "HEAD") + privacy_audit.private_sync_findings() + \
+            privacy_audit.stale_branch_findings()  # (merged local branches deleted first: the user's rule 2026-11-29)
     except Exception as error:  # noqa: BLE001 - fail closed
         findings.append(f"the privacy audit could not run ({error}): run `git priv pull` to get it")
     # 3. the debug log on this computer

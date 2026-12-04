@@ -59,6 +59,7 @@
 ## 資料與評估
 - `tools/build_lexicon.py`：從 [McBopomofo](https://github.com/openvanilla/McBopomofo) 的 `Source/Data` 重新產生 `data/lexicon.txt`
 - `tools/build_bigram.py data/bigram.bin 120 <parquet>... [--keep N,N] [--min-count N]`：從語料重新產生前後文模型（每個檔案最多取 120 百萬字，0 = 整個檔；`--keep` 一次輸出多種詞對數的檔案 `<輸出>.<N>`）
+- 補上詞庫缺的常用詞：把詞加進 `tools/build_lexicon.py` 的 `SUPPLEMENT_WORDS`（分數：這個詞在語料出現的次數除以總詞數，取 log10，最低 −6.0），再執行 `py tools/build_lexicon.py --patch data/lexicon.txt`。前後文模型以每個詞在詞庫裡的位置編號，詞庫一加詞，原本的檔案就讀不進來，所以接著執行 `py tools/build_bigram.py --add <加詞前的 lexicon.txt> <加詞前的 bigram.bin> data/bigram.bin 0 <parquet>...`：原有的詞對原樣保留、改用新詞庫的編號，只有新詞的頻率與前後詞對從語料算出來（整個重建的話，其他句子的選字也會跟著變）
 - `tools/english_check.py`：1 萬個常用英文單字中有幾個會被當成注音（目前 77 個，多是 `pm`、`dj` 這類縮寫）
 - `py tools/tune_english.py [--search]`：中英切分的評分參數在三組資料上的表現（`--search` 找更好的參數）：英文單字加空白要維持英文、純注音句子要全部轉中文、混打例子要照預期（多數是實測華碩的結果）
 - `tools/evaluate.py <parquet> 1000 [--no-bigram | --bigram 檔案] [--typed]`：用沒拿來訓練的文章測正確率；`--bigram` 也可以用在 `autocorrect_eval.py`、`tune_english.py`、`code_memory_eval.py`、`key_latency.py`，比較別的前後文模型檔\
@@ -82,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File tools\release.ps1 -Channel develop|main
 1. `-Phase prepare`：決定版號（`develop` 第三碼加 1；`main` 第二碼加 1、第三碼歸 0）、寫進 `VERSION` 並提交、跑完整檢查、建置安裝檔\
    `develop` 這次沒有改到會打包進安裝檔的東西（`cpp/`、`installer/`、`settings/`、`data/`、`VERSION`）時腳本什麼都不做（照樣可以推送，不建立 Release）
 2. 自己 `git push` 那個分支
-3. `-Phase publish`：建立 GitHub Release `vX.Y.Z`（`develop` 是 Pre-release），附上 `DualityIME-X.Y.Z-setup.exe`，說明從這次的提交訊息整理，只列使用者感受得到的改動（開頭是實機測試、測試、開發工具、使用說明、審查備忘、待辦、交接文件、推送檢查、README、發版的項目不列；「問題修正。」一律保留）\
+3. `-Phase publish`：建立 GitHub Release `vX.Y.Z`（`develop` 是 Pre-release），附上 `DualityIME-X.Y.Z-setup.exe`，說明用事先確認過的定稿：`-Phase prepare` 從這次的提交訊息整理出分組草稿 `out\release-notes-X.Y.Z.md`（新功能、改進、問題修正，只列使用者感受得到的改動：開頭是實機測試、測試、開發工具、使用說明、審查備忘、待辦、交接文件、推送檢查、README、發版的項目不列；「問題修正。」一律保留），改寫成給使用者看的定稿、確認過才發布；沒有確認紀錄、或確認後定稿又改過，publish 就停下來\
    tag 由 GitHub 建立；腳本不推送、不建本機 tag、不刪任何 tag 或 Release\
    `main` 發完會印出讓 `develop` 跟上 `main` 的指令（`git push origin main:develop`，或 `develop` 有自己的提交時先合併）
 

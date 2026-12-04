@@ -46,14 +46,16 @@ STEPS: list[tuple[str, list[str], Path, str | None]] = [
                   "tests.test_ja", "tests.test_ja_composer", "tests.test_ja_mixed", "tests.test_config_defaults",
                   "tests.test_ja_corpus", "tests.test_ja_sentences", "tests.test_ja_eval", "tests.test_ja_bigram",
                   "tests.test_lm_ja_prepare", "tests.test_ja_nbest", "tests.test_ja_rescore", "tests.test_ja_predict",
-                  "tests.test_ja_wiki_titles", "tests.test_ja_user"],
+                  "tests.test_ja_wiki_titles", "tests.test_ja_user", "tests.test_notes_audit"],
      ROOT,
      "tests/test_engine.py"),
     # The C++ engine (cpp\build.cmd: Visual Studio Build Tools with C++), then both engines
     # key by key: same output, same user.json and keys.json.
     ("cpp build", ["cmd", "/c", str(ROOT / "cpp" / "build.cmd")], ROOT, "cpp/build.cmd"),
-    # the input method's shared key record (#73, cpp/tools/key_record_test.cpp), on the build just made (findings #123)
-    ("key record", [PYTHON, "-m", "unittest", "tests.test_key_record"], ROOT, "tests/test_key_record.py"),
+    # the input method's shared key record (#73, cpp/tools/key_record_test.cpp), on the build just made (findings #123);
+    # and its pipe client while the engine loads (#92, cpp/tools/engine_client_test.cpp)
+    ("key record", [PYTHON, "-m", "unittest", "tests.test_key_record", "tests.test_engine_client"], ROOT,
+     "tests/test_key_record.py"),
     # 自訂外觀的動圖 (#56): the DLL's decoder (cpp/common/anim_image.cpp, through sz_trace --anim) against the frames
     # Pillow composites, on the build just made (skipped without Pillow)
     ("anim image", [PYTHON, "-m", "unittest", "tests.test_anim_image"], ROOT, "tests/test_anim_image.py"),
@@ -283,6 +285,12 @@ def run_steps() -> int:
         summary = lines[-1] if lines else ""
         status = "PASS" if code == 0 else "FAIL"
         print(f"{status}  {name:<12} {seconds:5.1f}s  {summary[:100]}")
+        # (#95: compare.py's time per setting, printed before its "same:" line - shown in the check's record too)
+        table = next((k for k, line in enumerate(lines) if line.startswith("time per setting")), None)
+        if not code and table is not None:
+            # (up to compare.py's "same:" line, not the last line: stderr comes after stdout - findings #278)
+            end = next((k for k in range(table, len(lines)) if lines[k].startswith("same: ")), len(lines))
+            print("\n".join(lines[table:end]))
         if code:
             failed.append((name, lines[-40:]))
         tree_after = push_audit.working_tree()

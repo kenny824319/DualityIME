@@ -50,6 +50,11 @@ add_executable(sz_keytest tools/key_record_test.cpp tip/key_record.cpp)
 target_include_directories(sz_keytest PRIVATE tip)
 target_link_libraries(sz_keytest advapi32)
 
+# the input method's pipe client while the engine loads (#92), against a fake engine on a pipe of its own
+add_executable(sz_pipetest tools/engine_client_test.cpp tip/engine_client.cpp common/pipe.cpp)
+target_include_directories(sz_pipetest PRIVATE common tip)
+target_link_libraries(sz_pipetest sz_engine advapi32)
+
 # the input method's windows drawn in a process of their own and saved as pictures (look at a window change without
 # installing the DLL: #69, #73)
 add_executable(sz_uishot tools/ui_shot.cpp tip/ui.cpp tip/appearance.cpp common/anim_image.cpp)

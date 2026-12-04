@@ -29,3 +29,6 @@
 ^(engine/lexicon\.py|cpp/engine/lexicon\.cpp|installer/src/Settings\.cs)$	\b(punct|ja_phrases)\.json\b  # 標點記憶（#83）與日文詞組記憶（#36 預測），和 user.json 分開的檔
 ^(engine/lexicon\.py|cpp/engine/lexicon\.cpp|installer/src/(Settings|Lookup)\.cs)$	\b(ja_picks|ja_dictionary)\.json\b  # 日文選字學習與日文自訂詞彙（#36 第 7 份），和 user.json 分開的檔；設定工具與框選查詢寫自訂詞彙、引擎讀
 ^installer/src/Lookup\.cs$	\bja_(dict|conn)\.bin\b  # 框選查詢從日文辭典與連接成本找讀音（#36 第 7 份，data/），只讀不寫
+^(engine/lexicon\.py|cpp/engine/lexicon\.(cpp|h)|installer/(build|install)\.ps1|tools/build_(standins|lexicon)\.py)$	\bstandin_readings\.txt\b|\bLICENSE-MOE-dict\.txt\b  # 教育部《重編國語辭典修訂本》的替身讀音清單與授權（#106，data/，tools/build_standins.py 產生），引擎只讀不寫
+^(engine/lexicon\.py|cpp/engine/lexicon\.cpp|installer/src/Settings\.cs)$	\bzh_fragments\.json\b  # Tab 補字記住的中文片段（#80），和 user.json 分開的檔；引擎讀寫，設定工具列出、刪除與備份
+^(engine/lexicon\.py|cpp/engine/lexicon\.cpp|installer/src/Settings\.cs)$	\bcontext\.json\b  # 前後文記憶：跨詞改選學到的寫法連同左右鄰字（#98），和 user.json 分開的檔；引擎讀寫，設定工具列出、刪除與備份
