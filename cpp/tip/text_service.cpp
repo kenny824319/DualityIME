@@ -37,6 +37,16 @@ void debug(const std::string& line) {
     fclose(f);
 }
 
+// The category manager without COM: CoCreateInstance fails in a thread whose COM is multithreaded (TIPCAP_COMLESS in
+// dllmain.cpp), and what is typed would have no underline. TF_CreateCategoryMgr is msctf.dll's own, in no header or library
+HRESULT create_category_mgr(ITfCategoryMgr** out) {
+    using Fn = HRESULT(WINAPI*)(ITfCategoryMgr**);
+    HMODULE msctf = GetModuleHandleW(L"msctf.dll");  // (loaded: it is what called us)
+    auto fn = msctf ? reinterpret_cast<Fn>(GetProcAddress(msctf, "TF_CreateCategoryMgr")) : nullptr;
+    if (fn) return fn(out);
+    return CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(out));
+}
+
 bool down(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 bool is_numpad(WPARAM vk) { return vk >= VK_NUMPAD0 && vk <= VK_DIVIDE; }
 bool printable(wchar_t ch) { return ch >= 0x20 && ch < 0x7f; }
@@ -302,7 +312,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* tm, TfClientId id, DWORD) {
         if (SUCCEEDED(tm->QueryInterface(IID_PPV_ARGS(&keys))))
             keys->AdviseKeyEventSink(client_id_, static_cast<ITfKeyEventSink*>(this), TRUE);
         ComPtr<ITfCategoryMgr> cats;
-        if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&cats))))
+        if (SUCCEEDED(create_category_mgr(&cats)))
             cats->RegisterGUID(GUID_AttrInput, &attr_atom_);
         // keyboard on, Chinese
         english_ = false;
