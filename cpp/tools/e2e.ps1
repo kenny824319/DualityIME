@@ -6,6 +6,7 @@
 #   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 [script] [-Mode:--tsf]
 # (-Mode:--tsf: the box talks TSF itself, like Word and Chrome, instead of through the IMM32 layer; a bare --tsf is
 # swallowed by PowerShell and never arrives)
+# (-Mode:--mta: the test window's thread has multithreaded COM, like Minecraft's before 26.1, Issue #4)
 # The engine just built is used if there is one (the protocol is the same), else the
 # installed one. If that engine is not running when the keys go out, the test stops:
 # the input method would start the everyday engine instead, with your learned words.

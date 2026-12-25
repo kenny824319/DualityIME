@@ -1,0 +1,5 @@
+# e2e-args: -Mode:--mta
+# A window whose thread has multithreaded COM (Minecraft before 26.1, Issue #4): without TIPCAP_COMLESS (cpp/tip/dllmain.cpp)
+# Windows never loads the DLL there, and each line gives the keys as they are (su3cl3)
+su3cl3{ENTER} => 你好
+{SHIFT}ab{SHIFT}cl3{ENTER} => ab好

@@ -67,6 +67,10 @@ const GUID* const kCategories[] = {
     &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,     // Microsoft Store apps
     &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,       // the 中／英 indicator on the taskbar
     &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    // threads whose COM is multithreaded (Minecraft before 26.1: it reads the hardware through WMI before it opens its
+    // window): without this Windows never loads the DLL there and only English comes out (Issue #4). It promises that
+    // the DLL needs no COM of the thread's: text_service.cpp's create_category_mgr
+    &GUID_TFCAT_TIPCAP_COMLESS,
 };
 
 HRESULT register_com(const std::wstring& path) {

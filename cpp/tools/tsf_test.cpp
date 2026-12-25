@@ -1,9 +1,10 @@
 // End-to-end test of the registered input method: opens a rich edit box,
 // switches this program (only) to 兩儀輸入法, types key scripts with SendInput and
 // checks the text that comes out.
-//   sz_tsftest <script file> [--tsf] [--tip {clsid} {profile}] [--lang 0411] [--open]
+//   sz_tsftest <script file> [--tsf] [--mta] [--tip {clsid} {profile}] [--lang 0411] [--open]
 // (--open: the input method turned on first - a Japanese one starts off: #36, tools/ja_google_eval.ps1; --shot <folder>:
 // each line's window saved as line<N>.bmp, the box zoomed three times)
+// (--mta: this thread's COM is multithreaded, like Minecraft's before 26.1 - Issue #4)
 // Script lines:  keys => expected text
 // keys: characters as typed, {ENTER} {ESC} {BACK} {DOWN} {UP} {LEFT} {RIGHT} {TAB} {PGDN} {PGUP}
 // {#5} (a numpad key) {SPACE} {SHIFT} (a Shift tap) {SBACK} (Shift+Backspace) {CBACK} (Ctrl+Backspace, #86)
@@ -233,7 +234,9 @@ int wmain(int argc, wchar_t** argv) {
     if (!sz::read_file(argv[1], script)) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);  // like current apps
     SetConsoleCtrlHandler(on_console_event, TRUE);  // (Ctrl+C or the console closed: held keys let go first)
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool mta = false;
+    for (int i = 2; i < argc; ++i) mta = mta || std::wstring(argv[i]) == L"--mta";
+    CoInitializeEx(nullptr, mta ? COINIT_MULTITHREADED : COINIT_APARTMENTTHREADED);
     LoadLibraryW(L"msftedit.dll");
     WNDCLASSW wc{};
     wc.lpfnWndProc = proc;
@@ -266,7 +269,16 @@ int wmain(int argc, wchar_t** argv) {
     }
     // only this program switches input method
     ComPtr<ITfInputProcessorProfileMgr> mgr;
-    HRESULT hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mgr));
+    HRESULT hr;
+    if (mta) {  // (CoCreateInstance can't make it in such a thread: msctf.dll's own way)
+        using Fn = HRESULT(WINAPI*)(ITfInputProcessorProfiles**);
+        auto fn = reinterpret_cast<Fn>(GetProcAddress(LoadLibraryW(L"msctf.dll"), "TF_CreateInputProcessorProfiles"));
+        ComPtr<ITfInputProcessorProfiles> profiles;
+        hr = fn ? fn(&profiles) : E_FAIL;
+        if (SUCCEEDED(hr)) hr = profiles.As(&mgr);
+    } else {
+        hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mgr));
+    }
     if (SUCCEEDED(hr))
         hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, lang, clsid, profile, nullptr,
                                   TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
